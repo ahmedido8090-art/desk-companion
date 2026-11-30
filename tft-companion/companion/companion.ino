@@ -1019,8 +1019,17 @@ void drawClock() {
   // only while the PC is sending, so it never shows a stale time
   if (clockText.length() == 0 || millis() - lastData > TIMEOUT_MS) return;
 
+  // shown as 12-hour; clockText stays 24-hour because the moods depend on it
+  int hour = clockText.toInt();
+  String shown = String(hour % 12 ? hour % 12 : 12) + clockText.substring(2);
+  const char *half = hour < 12 ? "AM" : "PM";
   text.setFont(u8g2_font_logisoso32_tn);
-  drawCentered(124, clockText, WHITE);
+  int timeWidth = textWidth(shown);
+  text.setFont(u8g2_font_6x13_te);
+  int left = (SCREEN_W - timeWidth - 3 - textWidth(half)) / 2;
+  drawText(left + timeWidth + 3, 124, half, GREY);
+  text.setFont(u8g2_font_logisoso32_tn);
+  drawText(left, 124, shown, WHITE);
   text.setFont(u8g2_font_6x13_te);
   drawCentered(140, dateText, GREY);
 
