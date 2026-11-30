@@ -1,0 +1,110 @@
+# ESP32 Desk Companion
+
+A little screen for your desk: synced Spotify lyrics with album art, an animated
+capybara that follows the time of day and reacts to what you're doing, and
+push-to-talk voice commands for a Windows PC.
+
+| Folder | Version |
+|---|---|
+| `tft-companion` | 1.8" 128x160 ST7735 colour screen, with voice commands |
+| `oled-companion` | Original 128x64 I2C OLED, lyrics only (no voice) |
+
+Each has `companion/` (ESP32 firmware) and `pc/` (Windows Python script).
+
+## Parts
+
+ESP32 dev board and a screen. For voice: INMP441 microphone, 2-leg push button,
+LED and a 220 Ω - 1 kΩ resistor.
+
+## Wiring (TFT version)
+
+| Screen pin | ESP32 |
+|---|---|
+| CS | GPIO 5 |
+| A0 (DC) | GPIO 21 |
+| RESET | GPIO 4 |
+| SCK | GPIO 18 |
+| SDA | GPIO 23 |
+
+Connect the screen's power and backlight pins as your module requires.
+
+| Part | ESP32 |
+|---|---|
+| INMP441 VDD | 3V3 (not 5V) |
+| INMP441 GND and L/R | GND |
+| INMP441 SCK | GPIO 26 |
+| INMP441 WS | GPIO 25 |
+| INMP441 SD | GPIO 33 |
+| Button | GPIO 27 and GND |
+| LED | GPIO 32 → resistor → long leg; short leg → GND |
+
+OLED version: SDA = GPIO 21, SCL = GPIO 22.
+
+## Firmware
+
+Install the ESP32 board package (tested with 4.0.0, TFT version) in the Arduino
+IDE or `arduino-cli`.
+
+- TFT libraries: *Adafruit ST7735 and ST7789 Library*, *Adafruit GFX Library*,
+  *U8g2_for_Adafruit_GFX*
+- OLED library: *U8g2*
+
+Then upload the sketch in `companion/`:
+
+```
+arduino-cli compile --upload -p COM4 -b esp32:esp32:esp32 tft-companion/companion
+```
+
+Change `COM4` to your board's port.
+
+## PC script
+
+From `tft-companion/pc` (tested with Python 3.14):
+
+```
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\python companion.py
+```
+
+The first start with voice downloads the speech model, which can take a few
+minutes. To start with Windows, make a shortcut to `.venv\Scripts\pythonw.exe`
+with `companion.py` as its argument and put it in the `shell:startup` folder.
+
+## Voice commands
+
+Hold the button, speak, let go. Speech is recognised on your PC
+(faster-whisper). A short tap clears the screen.
+
+| Say | What happens |
+|---|---|
+| open / launch / start / play *app* | Opens it (Start menu, desktop, Steam games) |
+| close / quit *app* | Closes it |
+| search for *words* | Google search; also "... on YouTube" |
+| search Spotify for *song* | Shows the results in Spotify |
+| next song, previous song, pause, resume | Controls Spotify |
+| ask Gemini *question* | Full answer in Chrome, short one on the screen |
+
+Newly installed apps are found automatically: the list is rescanned when an app
+isn't found. Add nicknames or other programs in `pc/apps.json`.
+
+Notes:
+
+- Closing normally works like clicking the window's X. **Discord and Spotify are
+  force-closed**, because their X only hides them.
+- "Ask Gemini" types into Chrome and presses Enter, only when Gemini is in front.
+  You need to be signed in.
+
+### Gemini short answers (optional)
+
+Create a key in [Google AI Studio](https://aistudio.google.com/apikey) and save
+it as the only line of `tft-companion/pc/gemini_key.txt`. That file is ignored by
+git; keep it private. The short answer is a separate reply from the one in
+Chrome, doesn't use web search, and can be wrong or out of date.
+
+## Privacy
+
+Sound is sent to the PC only while the button is held (plus a moment after). The
+latest recording is kept in `pc/last_command.wav`, and `pc/companion.log` records
+what was heard. Searches and Gemini questions are sent to those services. Lyrics
+come from [lrclib.net](https://lrclib.net).

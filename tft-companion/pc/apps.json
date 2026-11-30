@@ -1,0 +1,19 @@
+{
+  "nicknames": {
+    "vs code": "Visual Studio Code",
+    "code": "Visual Studio Code",
+    "gta": "Grand Theft Auto V",
+    "gta five": "Grand Theft Auto V",
+    "gta 5": "Grand Theft Auto V",
+    "chrome": "Google Chrome",
+    "obs": "OBS Studio",
+    "opera": "Opera GX Browser",
+    "browser": "Opera GX Browser",
+    "epic": "Epic Games Launcher",
+    "epic games": "Epic Games Launcher",
+    "vlc": "VLC media player",
+    "riot games": "Riot Client",
+    "files": "File Explorer"
+  },
+  "extra_apps": {}
+}

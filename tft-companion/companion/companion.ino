@@ -1,0 +1,1155 @@
+// TFT desk companion: shows Spotify lyrics sent by the PC, otherwise a chill face.
+// Screen: 1.8" 128x160 ST7735 (SPI), used upright.
+// Libraries: "Adafruit ST7735 and ST7789 Library", "Adafruit GFX Library",
+//            "U8g2_for_Adafruit_GFX"
+
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7735.h>
+#include <U8g2_for_Adafruit_GFX.h>
+#include "mic.h"  // push to talk: button, LED and microphone
+
+const int CS_PIN = 5;
+const int DC_PIN = 21;   // "A0" on the screen
+const int RST_PIN = 4;   // "RESET" on the screen
+// SCK = GPIO 18 and SDA = GPIO 23 are the ESP32's hardware SPI pins.
+
+// If colours or edges look wrong, try another one:
+// INITR_BLACKTAB, INITR_GREENTAB, INITR_REDTAB
+#define SCREEN_TYPE INITR_BLACKTAB
+const int ROTATION = 2;  // upright; 0 turns it by 180 degrees
+
+const int SCREEN_W = 128;
+const int SCREEN_H = 160;
+
+// colours (RGB565)
+const uint16_t BLACK = 0x0000;
+const uint16_t WHITE = 0xFFFF;
+const uint16_t GREY = 0x8410;
+const uint16_t DARK = 0x39E7;
+const uint16_t GREEN = 0x1DCA;  // Spotify-like
+const uint16_t PINK = 0xFB56;
+const uint16_t CYAN = 0x5F1F;
+const uint16_t YELLOW = 0xFEA0;
+
+Adafruit_ST7735 tft(CS_PIN, DC_PIN, RST_PIN);
+GFXcanvas16 canvas(SCREEN_W, SCREEN_H);  // draw here first, so nothing flickers
+U8G2_FOR_ADAFRUIT_GFX text;
+
+const unsigned long TIMEOUT_MS = 4000;  // no data this long -> back to the face
+const unsigned long PAGE_MS = 2500;     // flip time for very long lyric lines
+const unsigned long SLIDE_MS = 220;     // how long a word takes to glide in
+const int SLIDE_PIXELS = 6;             // how far below its spot it starts
+const int MAX_LINES = 12;
+const int MAX_WORDS = 96;
+
+const int COVER_SIZE = 88;  // must match COVER_SIZE in companion.py
+const int COVER_PIXELS = COVER_SIZE * COVER_SIZE;
+const int COVER_CHARS = 2 + 4 * COVER_PIXELS;  // "A\t" + 4 hex digits per pixel
+const int RX_LIMIT = COVER_CHARS + 1;
+
+uint16_t cover[COVER_PIXELS];
+bool haveCover = false;
+unsigned long coverAsked = 0;
+
+char rx[RX_LIMIT + 1];
+int rxLength = 0;
+
+unsigned long shownAt[MAX_WORDS];  // when each word appeared, 0 = not yet
+
+String title, lyric;
+String clockText, dateText, activity;
+long songPos = 0, songLen = 0;      // seconds
+long lineElapsed = 0, lineLen = 0;  // milliseconds, lineLen 0 = no karaoke
+unsigned long lineReceived = 0;
+bool playing = false;
+unsigned long lastData = 0;
+unsigned long titleStart = 0;
+const unsigned long DANCE_MS = 3500;
+unsigned long danceStart = 0;
+unsigned long lyricStart = 0;
+
+String wrapped[MAX_LINES];
+int lineCount = 0;
+
+// ---- colour theme, taken from the album cover ----
+struct Rgb {
+  float r, g, b;  // 0..255
+};
+Rgb themeAccent;  // title and progress bar
+Rgb themeLyric;   // the same colour, much paler
+Rgb themeDim;     // the same colour, much darker: lines and empty bar
+
+uint16_t to565(const Rgb &c) { return tft.color565(c.r, c.g, c.b); }
+
+// 0 gives `a`, 1 gives `b`
+Rgb blend(const Rgb &a, const Rgb &b, float amount) {
+  return {a.r + (b.r - a.r) * amount, a.g + (b.g - a.g) * amount,
+          a.b + (b.b - a.b) * amount};
+}
+
+float brightness(const Rgb &c) { return 0.299f * c.r + 0.587f * c.g + 0.114f * c.b; }
+
+void setTheme(const Rgb &accent) {
+  themeAccent = accent;
+  themeLyric = blend(accent, {255, 255, 255}, 0.65f);
+  themeDim = blend({0, 0, 0}, accent, 0.28f);
+}
+
+// used until a cover arrives
+void defaultTheme() {
+  themeAccent = {24, 184, 82};  // Spotify-like green
+  themeLyric = {255, 255, 255};
+  themeDim = {57, 60, 57};
+}
+
+// Picks the most vivid colour that covers a fair part of the picture
+void themeFromCover() {
+  const int HUES = 12;
+  float weight[HUES] = {0}, red[HUES] = {0}, green[HUES] = {0}, blue[HUES] = {0};
+  for (int i = 0; i < COVER_PIXELS; i++) {
+    int r = (cover[i] >> 11) * 255 / 31;
+    int g = ((cover[i] >> 5) & 63) * 255 / 63;
+    int b = (cover[i] & 31) * 255 / 31;
+    int high = max(r, max(g, b));
+    int chroma = high - min(r, min(g, b));
+    if (high < 60 || chroma < 40) continue;  // black, white and greys don't count
+
+    float hue;  // 0..6 around the colour wheel
+    if (high == r) hue = (g - b) / (float)chroma;
+    else if (high == g) hue = 2 + (b - r) / (float)chroma;
+    else hue = 4 + (r - g) / (float)chroma;
+    if (hue < 0) hue += 6;
+    int bin = (int)(hue * HUES / 6) % HUES;
+
+    weight[bin] += chroma;
+    red[bin] += r * (float)chroma;
+    green[bin] += g * (float)chroma;
+    blue[bin] += b * (float)chroma;
+  }
+
+  int best = 0;
+  for (int i = 1; i < HUES; i++) {
+    if (weight[i] > weight[best]) best = i;
+  }
+  // hardly any colour (a black and white cover): go silver
+  if (weight[best] < COVER_PIXELS * 3.0f) {
+    setTheme({215, 215, 225});
+    return;
+  }
+
+  Rgb c = {red[best] / weight[best], green[best] / weight[best],
+           blue[best] / weight[best]};
+  float scale = 255 / max(c.r, max(c.g, c.b));
+  c = {c.r * scale, c.g * scale, c.b * scale};
+  // blues and purples are still hard to read on black, so add some white
+  const float READABLE = 135;
+  float light = brightness(c);
+  if (light < READABLE) {
+    c = blend(c, {255, 255, 255}, (READABLE - light) / (255 - light));
+  }
+  setTheme(c);
+}
+
+int textWidth(const String &s) { return text.getUTF8Width(s.c_str()); }
+
+void drawText(int x, int y, const String &s, uint16_t color) {
+  text.setForegroundColor(color);
+  text.drawUTF8(x, y, s.c_str());
+}
+
+void drawCentered(int y, const String &s, uint16_t color) {
+  drawText((SCREEN_W - textWidth(s)) / 2, y, s, color);
+}
+
+int countWords(const String &line) {
+  int count = line.length() ? 1 : 0;
+  for (int i = 0; i < (int)line.length(); i++) {
+    if (line[i] == ' ') count++;
+  }
+  return count;
+}
+
+// Number of bytes in the UTF-8 character that starts with c
+int charLen(uint8_t c) {
+  if (c < 0x80) return 1;
+  if ((c & 0xE0) == 0xC0) return 2;
+  if ((c & 0xF0) == 0xE0) return 3;
+  return 4;
+}
+
+void addLine(const String &s, String *out, int maxLines, int &count) {
+  if (count < maxLines) out[count++] = s;
+}
+
+// Word wraps s into `out`, returns the number of lines
+int wrapText(const String &s, int width, String *out, int maxLines) {
+  int count = 0;
+  String line;
+  int start = 0;
+  while (start < (int)s.length()) {
+    int space = s.indexOf(' ', start);
+    if (space < 0) space = s.length();
+    String word = s.substring(start, space);
+    start = space + 1;
+    if (word.length() == 0) continue;
+
+    String candidate = line.length() ? line + " " + word : word;
+    if (textWidth(candidate) <= width) {
+      line = candidate;
+      continue;
+    }
+    if (line.length()) addLine(line, out, maxLines, count);
+    line = "";
+    // split words that are wider than the screen
+    for (int i = 0; i < (int)word.length();) {
+      int n = charLen(word[i]);
+      String ch = word.substring(i, i + n);
+      if (textWidth(line + ch) > width) {
+        addLine(line, out, maxLines, count);
+        line = "";
+      }
+      line += ch;
+      i += n;
+    }
+  }
+  if (line.length()) addLine(line, out, maxLines, count);
+  return count;
+}
+
+// Splits msg at tabs into exactly `count` fields; the last one takes the rest
+bool splitFields(const String &msg, String *out, int count) {
+  int start = 0;
+  for (int i = 0; i < count - 1; i++) {
+    int tab = msg.indexOf('\t', start);
+    if (tab < 0) return false;
+    out[i] = msg.substring(start, tab);
+    start = tab + 1;
+  }
+  out[count - 1] = msg.substring(start);
+  return true;
+}
+
+// the PC's answer to a voice command
+const unsigned long ANSWER_MS = 3000;
+const unsigned long LONG_ANSWER_MS = 15000;  // a Gemini answer, to read it
+const unsigned long THINK_MS = 40000;  // give up waiting for an answer
+String answer;
+bool answerGood = false;
+bool answerLong = false;
+unsigned long answeredAt = 0;       // 0 = nothing to show
+unsigned long answeredRecording = 0;  // which recording has been answered
+
+// Tab separated messages:
+//   V  kind (0 failed, 1 done, 2 long answer)  text to show (empty = clear)
+//   I clock  date  activity (may be empty)
+//   P  title  position(s)  length(s)  line elapsed(ms)  line length(ms)  lyric
+//   A  album cover, 4 hex digits per pixel (belongs to the song in the last P)
+// The board sends "?cover" back when it needs the cover.
+int hexValue(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  return -1;
+}
+
+void handleCover() {
+  if (rxLength != COVER_CHARS) return;  // damaged, it will be asked for again
+  for (int i = 2; i < COVER_CHARS; i++) {
+    if (hexValue(rx[i]) < 0) return;
+  }
+  for (int i = 0; i < COVER_PIXELS; i++) {
+    const char *h = rx + 2 + 4 * i;
+    cover[i] = (hexValue(h[0]) << 12) | (hexValue(h[1]) << 8) |
+               (hexValue(h[2]) << 4) | hexValue(h[3]);
+  }
+  haveCover = true;
+  themeFromCover();
+  // receiving it pauses the screen, so give the dance its full time again
+  if (millis() - danceStart < DANCE_MS) danceStart = millis();
+}
+
+void handleMessage() {
+  if (rxLength >= 2 && rx[0] == 'A' && rx[1] == '\t') {
+    handleCover();
+    return;
+  }
+  if (rxLength > 600) return;  // too long to be a text message
+  String msg(rx);
+  String f[7];
+  if (msg.startsWith("V\t") && splitFields(msg, f, 3)) {
+    answerGood = f[1] == "1";
+    answerLong = f[1] == "2";
+    answer = f[2];
+    answeredAt = answer.length() ? max(millis(), 1UL) : 0;
+    answeredRecording = micStarted;
+    return;
+  }
+  if (msg.startsWith("I\t") && splitFields(msg, f, 4)) {
+    clockText = f[1];
+    dateText = f[2];
+    activity = f[3];
+    playing = false;
+    lastData = millis();
+    return;
+  }
+  if (!msg.startsWith("P\t") || !splitFields(msg, f, 7)) return;
+
+  songPos = f[2].toInt();
+  songLen = f[3].toInt();
+  // the same text starting over (repeated line, or rewound) animates again
+  bool restarted = f[4].toInt() < lineElapsed - 1500;
+  if (restarted || f[6] != lyric || !playing) memset(shownAt, 0, sizeof(shownAt));
+  lineElapsed = f[4].toInt();
+  lineLen = f[5].toInt();
+  lineReceived = millis();
+
+  if (f[1] != title) {
+    title = f[1];
+    titleStart = millis();
+    danceStart = millis();
+    haveCover = false;  // the old cover belongs to the previous song
+    defaultTheme();
+    coverAsked = millis();  // the PC sends it by itself, give it a moment
+  }
+  if (f[6] != lyric) {
+    lyric = f[6];
+    lyricStart = millis();
+    lineCount = wrapText(lyric, SCREEN_W - 4, wrapped, MAX_LINES);
+  }
+  playing = true;
+  lastData = millis();
+}
+
+void readSerial() {
+  unsigned long start = millis();
+  uint8_t chunk[256];
+  // A long message (a cover) is read to its end before drawing again, otherwise
+  // the receive buffer overflows. The time limit covers a message that stops.
+  while ((Serial.available() || rxLength > 600) && millis() - start < 1500) {
+    int waiting = min(Serial.available(), (int)sizeof(chunk));
+    if (waiting == 0) {
+      delay(1);
+      continue;
+    }
+    int count = Serial.read(chunk, waiting);
+    for (int i = 0; i < count; i++) {
+      char c = chunk[i];
+      if (c == '\n') {
+        rx[rxLength] = 0;
+        handleMessage();
+        rxLength = 0;
+      } else if (c != '\r' && rxLength < RX_LIMIT) {
+        rx[rxLength++] = c;
+      }
+    }
+  }
+}
+
+void drawNote(int x, int y, uint16_t color) {
+  canvas.fillCircle(x, y, 3, color);
+  canvas.drawFastVLine(x + 3, y - 12, 12, color);
+  canvas.drawLine(x + 3, y - 12, x + 8, y - 8, color);
+}
+
+void drawCover() {
+  int x = (SCREEN_W - COVER_SIZE) / 2;
+  int y = 2;
+  if (haveCover) {
+    canvas.drawRGBBitmap(x, y, cover, COVER_SIZE, COVER_SIZE);
+  } else {
+    canvas.drawRect(x, y, COVER_SIZE, COVER_SIZE, DARK);
+    drawNote(x + COVER_SIZE / 2 - 3, y + COVER_SIZE / 2 + 6, GREY);
+  }
+}
+
+// "song - artist", scrolls if it doesn't fit
+void drawTitle() {
+  const int y = 103;
+  int w = textWidth(title);
+  if (w <= SCREEN_W) {
+    drawCentered(y, title, to565(themeAccent));
+  } else {
+    int gap = 30;
+    unsigned long t = millis() - titleStart;
+    int offset = t < 1500 ? 0 : (int)(((t - 1500) / 40) % (w + gap));
+    drawText(-offset, y, title, to565(themeAccent));
+    drawText(-offset + w + gap, y, title, to565(themeAccent));
+  }
+  canvas.drawFastHLine(0, 108, SCREEN_W, to565(themeDim));
+}
+
+// fades the lyric colour in, from black (0) to full (1)
+uint16_t shade(float amount) { return to565(blend({0, 0, 0}, themeLyric, amount)); }
+
+// Draws the words of one line whose turn has come, each gliding up and fading in.
+// `sung` is how far (in pixels) the singing has got within this line.
+// `word` counts words across the whole lyric.
+void drawWords(const String &line, int x, int baseline, long sung, int &word) {
+  unsigned long now = millis();
+  int start = 0;
+  while (start < (int)line.length()) {
+    int space = line.indexOf(' ', start);
+    int end = space < 0 ? line.length() : space;
+    int offset = textWidth(line.substring(0, start));  // fixed spot in the line
+    if (word < MAX_WORDS) {
+      if (shownAt[word] == 0 && offset <= sung) shownAt[word] = max(now, 1UL);
+      if (shownAt[word] != 0) {
+        float left = 1.0f - min((now - shownAt[word]) / (float)SLIDE_MS, 1.0f);
+        int drop = round(SLIDE_PIXELS * left * left * left);  // slows as it lands
+        drawText(x + offset, baseline + drop, line.substring(start, end),
+                 shade(1.0f - 0.7f * left));
+      }
+    }
+    word++;
+    start = end + 1;
+  }
+}
+
+// Lyric, 3 lines per page, appearing word by word
+void drawLyricLines() {
+  if (lineCount == 0) return;
+
+  // estimate how many pixels of the whole lyric have been "sung"
+  long sung = 0;
+  if (lineLen > 0) {
+    long total = 0;
+    for (int i = 0; i < lineCount; i++) total += textWidth(wrapped[i]);
+    long elapsed = lineElapsed + (long)(millis() - lineReceived);
+    sung = (long)(total * constrain(elapsed / (float)lineLen, 0.0f, 1.0f));
+  }
+
+  int pages = (lineCount + 2) / 3;
+  int page = 0;
+  if (lineLen > 0) {
+    // follow the singing
+    long before = 0;
+    for (int i = 0; i < lineCount; i++) {
+      before += textWidth(wrapped[i]);
+      page = i / 3;
+      if (sung < before) break;
+    }
+  } else {
+    page = min((int)((millis() - lyricStart) / PAGE_MS), pages - 1);
+  }
+
+  int first = page * 3;
+  int word = 0;
+  for (int i = 0; i < first; i++) {
+    sung -= textWidth(wrapped[i]);
+    word += countWords(wrapped[i]);
+  }
+
+  int shown = min(3, lineCount - first);
+  int y = 121 + (3 - shown) * 7;
+  for (int i = 0; i < shown; i++) {
+    const String &s = wrapped[first + i];
+    int w = textWidth(s);
+    // x comes from the full line, so words don't move as more appear.
+    // Messages without timing show all their words at once.
+    drawWords(s, (SCREEN_W - w) / 2, y + i * 13, lineLen > 0 ? sung : 100000L, word);
+    sung -= w;
+  }
+}
+
+String formatTime(long seconds) {
+  char buffer[12];
+  snprintf(buffer, sizeof(buffer), "%ld:%02ld", seconds / 60, seconds % 60);
+  return String(buffer);
+}
+
+// elapsed time, progress bar, song length
+void drawSongTime() {
+  String now = formatTime(songPos);
+  String total = formatTime(songLen);
+  text.setFont(u8g2_font_5x7_tr);
+  int leftWidth = textWidth(now);
+  int rightWidth = textWidth(total);
+  drawText(1, 159, now, GREY);
+  drawText(SCREEN_W - 1 - rightWidth, 159, total, GREY);
+  int barX = leftWidth + 5;
+  int barWidth = SCREEN_W - rightWidth - 5 - barX;
+  canvas.fillRect(barX, 154, barWidth, 4, to565(themeDim));
+  if (songLen > 0) {
+    canvas.fillRect(barX, 154, barWidth * constrain(songPos, 0L, songLen) / songLen, 4,
+                    to565(themeAccent));
+  }
+  text.setFont(u8g2_font_6x13_te);
+}
+
+// a hint of the cover's colour, strongest at the top and fading downwards
+void drawPlayerBackground() {
+  const float TOP_TINT = 0.30f, BOTTOM_TINT = 0.08f;  // 0 = black, 1 = full colour
+  for (int y = 0; y < SCREEN_H; y++) {
+    float tint = TOP_TINT + (BOTTOM_TINT - TOP_TINT) * y / (SCREEN_H - 1);
+    canvas.drawFastHLine(0, y, SCREEN_W, to565(blend({0, 0, 0}, themeAccent, tint)));
+  }
+}
+
+void drawLyrics() {
+  drawPlayerBackground();
+  drawCover();
+  drawTitle();
+  drawLyricLines();
+  drawSongTime();
+}
+
+// idle scene: a capybara whose day follows the clock
+const int SLEEPING = 0;  // 00:00 - 05:59
+const int MORNING = 1;   // 06:00 - 09:59, just woke up and still yawning
+const int DAY = 2;       // 10:00 - 17:59
+const int EVENING = 3;   // 18:00 - 20:59
+const int SLEEPY = 4;    // 21:00 - 23:59
+
+const int EYES_CLOSED = 0, EYES_OPEN = 1, EYES_HALF = 2, EYES_HAPPY = 3;
+const uint16_t FUR = 0xB3E9;
+const uint16_t FUR_DARK = 0x82C6;
+const uint16_t MUZZLE = 0x7AA7;
+const uint16_t BELLY = 0xD50E;
+const uint16_t DARK_BROWN = 0x3923;
+const uint16_t BLUSH = 0xF430;
+const uint16_t YUZU = 0xFD23;
+const uint16_t YUZU_SHINE = 0xFEEF;
+const uint16_t LEAF = 0x5D69;
+const uint16_t SHADOW = 0x2B66;
+const uint16_t CUSHION = 0x6B37;
+const uint16_t CUSHION_SHADE = 0x4A31;
+const uint16_t MOON = 0xFF31;
+const uint16_t LAVENDER = 0xBE5F;
+
+void fillOval(int cx, int cy, int rx, int ry, uint16_t color) {
+  for (int dy = -ry; dy <= ry; dy++) {
+    float k = dy / (ry + 0.5f);
+    int half = rx * sqrtf(1 - k * k) + 0.5f;
+    canvas.drawFastHLine(cx - half, cy + dy, 2 * half + 1, color);
+  }
+}
+
+int currentMood() {
+  // without a fresh time from the PC the cat just sleeps
+  if (clockText.length() < 5 || millis() - lastData > TIMEOUT_MS) return SLEEPING;
+  int hour = clockText.toInt();
+  if (hour < 6) return SLEEPING;
+  if (hour < 10) return MORNING;
+  if (hour < 18) return DAY;
+  if (hour < 21) return EVENING;
+  return SLEEPY;
+}
+
+void drawSun(int x, int y, uint16_t color, bool rays) {
+  canvas.fillCircle(x, y, 8, color);
+  if (!rays) return;
+  for (int i = 0; i < 8; i++) {
+    float angle = i * PI / 4;
+    canvas.drawLine(x + round(cos(angle) * 11), y + round(sin(angle) * 11),
+                    x + round(cos(angle) * 14), y + round(sin(angle) * 14), color);
+  }
+}
+
+void drawCloud(int x, int y, uint16_t color) {
+  fillOval(x, y + 3, 13, 4, color);
+  canvas.fillCircle(x - 4, y, 5, color);
+  canvas.fillCircle(x + 4, y - 1, 6, color);
+}
+
+void drawSky(int mood) {
+  // colour at the top and at the horizon, one row per mood
+  const uint8_t colors[][6] = {{8, 14, 52, 3, 5, 20},
+                               {90, 120, 200, 250, 170, 130},
+                               {60, 140, 230, 150, 205, 245},
+                               {60, 40, 110, 220, 100, 80},
+                               {18, 20, 66, 12, 12, 40}};
+  const uint8_t *c = colors[mood];
+  for (int y = 0; y < 100; y++) {
+    float mix = min(y / 70.0f, 1.0f);
+    float light = y < 70 ? 1.0f : (100 - y) / 30.0f;  // fades to black
+    canvas.drawFastHLine(0, y, SCREEN_W,
+                         tft.color565((c[0] + (c[3] - c[0]) * mix) * light,
+                                      (c[1] + (c[4] - c[1]) * mix) * light,
+                                      (c[2] + (c[5] - c[2]) * mix) * light));
+  }
+
+  bool night = mood == SLEEPING || mood == SLEEPY;
+  if (night) {
+    // crescent moon: one circle with a second one cut out of it
+    for (int dy = -10; dy <= 10; dy++) {
+      for (int dx = -10; dx <= 10; dx++) {
+        if (dx * dx + dy * dy <= 105 && (dx - 6) * (dx - 6) + (dy + 4) * (dy + 4) > 90) {
+          canvas.drawPixel(106 + dx, 17 + dy, MOON);
+        }
+      }
+    }
+  }
+
+  const uint8_t stars[][2] = {{10, 10}, {30, 24}, {52, 8},  {76, 20},
+                              {17, 43}, {118, 42}, {88, 6}};
+  int starCount = night ? 7 : mood == EVENING ? 3 : 0;
+  for (int i = 0; i < starCount; i++) {
+    int x = stars[i][0], y = stars[i][1];
+    // each one sparkles now and then, at its own moment
+    if ((millis() + i * 900) % 4200 < 700) {
+      canvas.drawFastHLine(x - 2, y, 5, GREY);
+      canvas.drawFastVLine(x, y - 2, 5, GREY);
+    }
+    canvas.drawPixel(x, y, WHITE);
+  }
+
+  if (mood == MORNING) drawSun(106, 30, tft.color565(255, 210, 90), true);
+  if (mood == DAY) drawSun(106, 17, tft.color565(255, 225, 60), true);
+  if (mood == EVENING) drawSun(108, 40, tft.color565(255, 140, 60), false);
+
+  if (mood == MORNING || mood == DAY) {
+    uint16_t cloud = mood == DAY ? WHITE : tft.color565(255, 225, 215);
+    // slowly drift to the right and come back in from the left
+    drawCloud((int)((millis() / 400 + 44) % 170) - 20, 16, cloud);
+    drawCloud((int)((millis() / 600 + 94) % 170) - 20, 30, cloud);
+  }
+}
+
+// The capybara is drawn side-on. Sideways positions are measured from capyX and
+// mirrored when it faces left; capyLift raises the whole animal for a hop.
+int capyX = 60;
+int capyDir = 1;  // 1 = facing right, -1 = facing left
+int capyLift = 0;
+const int GROUND_Y = 83;
+
+int sideX(int dx) { return capyX + capyDir * dx; }
+
+void part(int dx, int y, int rx, int ry, uint16_t color) {
+  fillOval(sideX(dx), y - capyLift, rx, ry, color);
+}
+
+void partLine(int dx1, int y1, int dx2, int y2, uint16_t color) {
+  canvas.drawLine(sideX(dx1), y1 - capyLift, sideX(dx2), y2 - capyLift, color);
+}
+
+void partDot(int dx, int y, uint16_t color) {
+  canvas.drawPixel(sideX(dx), y - capyLift, color);
+}
+
+void partBox(int dx, int y, int w, int h, int r, uint16_t color) {
+  int left = capyDir > 0 ? sideX(dx) : sideX(dx) - w + 1;
+  canvas.fillRoundRect(left, y - capyLift, w, h, r, color);
+}
+
+// from `top` down to a paw resting at height `foot`
+void drawLeg(int dx, int top, int footDx, int foot, uint16_t color) {
+  for (int w = -3; w <= 3; w++) partLine(dx + w, top, footDx + w, foot - 2, color);
+  part(footDx + 1, foot - 2, 4, 2, MUZZLE);
+}
+
+void drawFurMarks(int dx, int y) {
+  const int8_t marks[][2] = {{-14, -5}, {-7, -8}, {-17, 2}, {-3, -3}, {-10, 0}};
+  for (auto &m : marks) partLine(dx + m[0], y + m[1], dx + m[0] + 3, y + m[1], FUR_DARK);
+}
+
+void drawCapyEye(int dx, int y, int kind) {
+  if (kind == EYES_OPEN || kind == EYES_HALF) {
+    part(dx, y, 2, 3, DARK_BROWN);
+    if (kind == EYES_OPEN) {  // sparkle
+      partDot(dx, y - 2, WHITE);
+      partDot(dx + 1, y - 2, WHITE);
+      partDot(dx + 1, y - 1, WHITE);
+      return;
+    }
+    for (int row = y - 3; row < y; row++) partLine(dx - 3, row, dx + 3, row, FUR);
+    partLine(dx - 3, y, dx + 3, y, DARK_BROWN);  // heavy eyelid
+    return;
+  }
+  // closed: curved down when asleep, curved up when happy
+  for (int i = -3; i <= 3; i++) {
+    int bend = (int)(2 * (1 - i * i / 9.0f) + 0.5f);
+    int row = kind == EYES_HAPPY ? y + 1 - bend : y - 1 + bend;
+    partDot(dx + i, row, DARK_BROWN);
+    partDot(dx + i, row + 1, DARK_BROWN);
+  }
+}
+
+void drawCapyHead(int hx, int hy, int eyes, float yawn) {
+  int twitch = millis() % 5300 < 180 ? 1 : 0;  // ear flick
+
+  part(hx - 3, hy - 12, 3, 4, FUR_DARK);             // far ear
+  partBox(hx - 13, hy - 11, 28, 23, 9, FUR);         // skull
+  partBox(hx + 3, hy - 8, 18, 20, 7, FUR);           // long blunt snout
+  partBox(hx + 11, hy - 6, 11, 17, 5, MUZZLE);       // muzzle
+  part(hx - 9, hy - 11 + twitch, 4, 4, FUR_DARK);    // near ear
+  part(hx - 9, hy - 11 + twitch, 2, 2, BLUSH);
+  partDot(hx + 18, hy - 3, DARK_BROWN);              // nostril
+  partDot(hx + 18, hy - 2, DARK_BROWN);
+  partDot(hx + 17, hy - 3, DARK_BROWN);
+
+  drawCapyEye(hx + 2, hy - 3, eyes);
+  part(hx, hy + 3, 3, 2, BLUSH);
+
+  if (yawn > 0.15f) {
+    int open = 1 + round(yawn * 3);
+    part(hx + 15, hy + 5 + open, 4, open, DARK_BROWN);
+    if (open > 2) part(hx + 15, hy + 4 + open * 3 / 2, 2, 1, BLUSH);  // tongue
+  } else {
+    partLine(hx + 18, hy + 2, hx + 18, hy + 5, DARK_BROWN);
+    partLine(hx + 18, hy + 5, hx + 13, hy + 7, DARK_BROWN);
+  }
+
+  // a little orange balanced on top
+  part(hx + 2, hy - 16, 5, 5, YUZU);
+  partDot(hx, hy - 18, YUZU_SHINE);
+  part(hx + 5, hy - 21, 3, 1, LEAF);
+}
+
+// lying down: evening and night
+void drawLoaf(int eyes, float yawn, int headY) {
+  int breath = round(1 + sin(millis() / 800.0));  // 0..2 pixels, slow
+  part(-9, 65 - breath, 28, 14 + breath, FUR);
+  part(-4, 74, 20, 4, BELLY);
+  drawFurMarks(-9, 65 - breath);
+  part(-22, 74, 9, 5, FUR_DARK);
+  drawCapyHead(14, headY, eyes, yawn);
+  part(13, 78, 6, 3, MUZZLE);
+  part(25, 78, 5, 2, MUZZLE);
+}
+
+void drawWalking(float phase, int eyes) {
+  int bob = abs(sin(phase)) * 1.5f;
+  // two far legs first (darker), then the two near ones
+  const int hips[] = {-15, 9, -21, 3};
+  const float offsets[] = {PI, 0, 0, PI};
+  for (int i = 0; i < 4; i++) {
+    int swing = round(sin(phase + offsets[i]) * 4);
+    int raise = round(max(0.0f, cosf(phase + offsets[i])) * 3);
+    drawLeg(hips[i], 68 - bob, hips[i] + swing, GROUND_Y - raise, i < 2 ? FUR_DARK : FUR);
+  }
+  part(-9, 63 - bob, 24, 14, FUR);
+  part(-6, 72 - bob, 17, 4, BELLY);
+  drawFurMarks(-9, 63 - bob);
+  drawCapyHead(13, 52 - bob, eyes, 0);
+}
+
+void drawSitting(int eyes, float yawn) {
+  part(-13, 71, 17, 12, FUR);
+  part(-1, 63, 13, 17, FUR);
+  part(3, 69, 7, 11, BELLY);
+  drawFurMarks(-8, 70);
+  part(-8, 80, 10, 3, MUZZLE);
+  drawLeg(3, 66, 4, GROUND_Y, FUR_DARK);
+  drawLeg(9, 66, 10, GROUND_Y, FUR);
+  drawCapyHead(5, 46, eyes, yawn);
+}
+
+// front down, bottom up
+void drawStretching(float yawn) {
+  drawLeg(-19, 66, -19, GROUND_Y, FUR_DARK);
+  for (int i = 0; i <= 10; i++) part(-16 + 2 * i, 62 + i, 12, 12 - i / 3, FUR);
+  part(-17, 62, 14, 13, FUR);
+  drawFurMarks(-12, 61);
+  drawLeg(-26, 66, -26, GROUND_Y, FUR);
+  drawLeg(9, 77, 29, GROUND_Y, FUR_DARK);
+  drawCapyHead(13, 64, EYES_CLOSED, yawn);
+  drawLeg(13, 79, 36, GROUND_Y + 1, FUR_DARK);
+}
+
+void drawGrass(int mood) {
+  float dim = mood == SLEEPING || mood == SLEEPY ? 0.4f : 1.0f;
+  for (int y = 76; y < 96; y++) {
+    float light = dim * (y < 86 ? 1.0f : (96 - y) / 10.0f);
+    canvas.drawFastHLine(0, y, SCREEN_W, tft.color565(70 * light, 160 * light, 70 * light));
+  }
+  const uint8_t flowers[][2] = {{9, 80}, {27, 87}, {104, 86}, {119, 79}};
+  for (auto &f : flowers) {
+    fillOval(f[0], f[1], 2, 2, WHITE);
+    canvas.drawPixel(f[0], f[1], YUZU);
+  }
+}
+
+void drawButterfly(int x, int y) {
+  int wing = millis() / 120 % 2 ? 3 : 1;  // flapping
+  fillOval(x - wing, y - 1, wing, 3, PINK);
+  fillOval(x + wing, y - 1, wing, 3, PINK);
+  canvas.drawFastVLine(x, y - 3, 6, DARK_BROWN);
+}
+
+// What it does while up and about, in order, then starts over
+const int WALK = 0, SIT = 1, STRETCH = 2, CHASE = 3;
+struct Step {
+  int action;
+  unsigned long ms;
+  int from, to;  // where it starts and ends up
+  int facing;
+};
+const Step ROUTINE[] = {
+    {WALK, 6000, 32, 86, 1},    {SIT, 5000, 86, 86, 1},   {WALK, 5000, 86, 42, -1},
+    {STRETCH, 4500, 42, 42, 1}, {CHASE, 7000, 42, 84, 1}, {SIT, 4000, 84, 84, -1},
+    {WALK, 6000, 84, 32, -1},
+};
+
+void drawRoutine(int mood) {
+  unsigned long now = millis();
+  unsigned long total = 0;
+  for (auto &step : ROUTINE) total += step.ms;
+  unsigned long t = now % total;
+  int index = 0;
+  while (t >= ROUTINE[index].ms) t -= ROUTINE[index++].ms;
+  const Step &step = ROUTINE[index];
+  float progress = t / (float)step.ms;
+
+  capyX = step.from + round((step.to - step.from) * progress);
+  capyDir = step.facing;
+  capyLift = step.action == CHASE ? round(abs(sin(t / 350.0)) * 6) : 0;
+  int blink = now % 4000 < 150 ? EYES_CLOSED : EYES_OPEN;
+
+  drawGrass(mood);
+  fillOval(capyX, GROUND_Y, 26, 2, SHADOW);
+
+  if (step.action == SIT) {
+    // yawns in the morning, looks pleased later in the day
+    float yawn = 0;
+    if (mood == MORNING && t > 1200 && t < 3200) yawn = sin((t - 1200) / 2000.0 * PI);
+    int eyes = blink;
+    if (progress > 0.65f) eyes = EYES_HAPPY;
+    if (yawn > 0.3f) eyes = EYES_CLOSED;
+    drawSitting(eyes, yawn);
+  } else if (step.action == STRETCH) {
+    drawStretching(mood == MORNING ? sin(progress * PI) : 0);
+  } else {
+    drawWalking(now / 110.0f, blink);
+    if (step.action == CHASE) {
+      int x = min(capyX + 34 + (int)round(sin(now / 300.0) * 6), 122);
+      drawButterfly(x, 32 + round(sin(now / 210.0) * 7));
+    }
+  }
+}
+
+void drawCapybara(int mood) {
+  unsigned long now = millis();
+  if (mood == MORNING || mood == DAY) {
+    drawRoutine(mood);
+    return;
+  }
+
+  fillOval(64, 80, 52, 8, CUSHION_SHADE);
+  fillOval(64, 78, 52, 7, CUSHION);
+  capyX = 60;
+  capyDir = 1;
+  capyLift = 0;
+
+  if (mood == EVENING) {
+    int eyes = now % 4000 < 150 ? EYES_CLOSED : EYES_OPEN;
+    if (now % 9000 > 6000) eyes = EYES_HAPPY;
+    drawLoaf(eyes, 0, 58);
+  } else if (mood == SLEEPY) {
+    float yawn = now % 11000 < 2000 ? sin(now % 11000 / 2000.0 * PI) : 0;
+    bool nodding = now % 7000 > 5200;
+    int eyes = nodding || yawn > 0.3f ? EYES_CLOSED : EYES_HALF;
+    drawLoaf(eyes, yawn, nodding ? 63 : 60);
+  } else {
+    drawLoaf(EYES_CLOSED, 0, 66);
+    // "z z z" drifting up towards the moon
+    for (int i = 0; i < 3; i++) {
+      unsigned long t = (now + i * 1400) % 4200;
+      text.setFont(t < 2100 ? u8g2_font_5x7_tr : u8g2_font_6x13_te);
+      drawText(90 + t / 400, 46 - t / 160, "z", LAVENDER);
+    }
+    text.setFont(u8g2_font_6x13_te);
+  }
+}
+
+// ---- reactions to what you're doing on the PC ----
+const int NOTHING = 0, GAMING = 1, CODING = 2, WORKING = 3, WATCHING = 4, CHATTING = 5,
+          PICKING = 6;
+const unsigned long SETTLE_MS = 1500;  // ignores quick switches between windows
+
+const uint16_t GEAR = 0x3188;
+const uint16_t PURPLE = 0x7AD9;
+const uint16_t SILVER = 0xAD57;
+const uint16_t RED = 0xE1E7;
+const uint16_t POPCORN = 0xFF52;
+
+// matches the texts from ACTIVITIES in companion.py
+int reactionFor(const String &what) {
+  if (what.startsWith("playing") || what.startsWith("in the League")) return GAMING;
+  if (what.startsWith("coding") || what.startsWith("in the terminal")) return CODING;
+  if (what.startsWith("writing") || what.startsWith("working") ||
+      what.startsWith("making") || what.startsWith("taking")) {
+    return WORKING;
+  }
+  if (what.startsWith("watching")) return WATCHING;
+  if (what.startsWith("chatting")) return CHATTING;
+  if (what.startsWith("picking")) return PICKING;
+  return NOTHING;
+}
+
+int currentReaction() {
+  static int shown = NOTHING, wanted = NOTHING;
+  static unsigned long since = 0;
+  bool fresh = clockText.length() && millis() - lastData <= TIMEOUT_MS;
+  int latest = fresh ? reactionFor(activity) : NOTHING;
+  if (latest != wanted) {
+    wanted = latest;
+    since = millis();
+  }
+  if (millis() - since >= SETTLE_MS) shown = wanted;
+  return shown;
+}
+
+void drawHeadset(int hx, int hy, bool mic) {
+  for (int o = 0; o < 2; o++) {
+    partLine(hx - 9, hy - 8 + o, hx - 4, hy - 13 + o, GEAR);
+    partLine(hx - 4, hy - 13 + o, hx + 9, hy - 12 + o, GEAR);
+  }
+  part(hx - 8, hy - 3, 5, 7, GEAR);
+  part(hx - 8, hy - 3, 2, 4, PURPLE);
+  if (mic) {
+    partLine(hx - 6, hy + 3, hx + 2, hy + 10, GEAR);
+    partLine(hx + 2, hy + 10, hx + 9, hy + 10, GEAR);
+    part(hx + 10, hy + 10, 2, 2, GEAR);
+  }
+}
+
+void drawGlasses(int hx, int hy) {
+  canvas.drawCircle(sideX(hx + 2), hy - 3 - capyLift, 6, GEAR);
+  partLine(hx - 4, hy - 4, hx - 8, hy - 7, GEAR);
+  partLine(hx + 8, hy - 4, hx + 13, hy - 5, GEAR);
+}
+
+void drawLaptop(bool code) {
+  unsigned long now = millis();
+  partBox(20, 79, 29, 4, 1, SILVER);
+  for (int o = 0; o < 10; o++) {
+    partLine(44 + o, 80, 53 + o, 56, o == 0 || o > 7 ? SILVER : GEAR);
+  }
+  partLine(43, 79, 52, 56, LAVENDER);  // light from the screen
+  part(24, 77 + (now / 140 % 2), 6, 3, MUZZLE);  // typing paw
+  if (code) {
+    int rise = now / 120 % 18;
+    drawText(sideX(32), 42 - rise, "</>", LAVENDER);
+  }
+}
+
+void drawController() {
+  unsigned long now = millis();
+  int shake = now % 2600 < 700 ? (int)(now / 80 % 2) : 0;  // an intense moment
+  partBox(14, 66 + shake, 25, 12, 5, PURPLE);
+  partLine(18, 71 + shake, 24, 71 + shake, WHITE);  // d-pad
+  partLine(21, 68 + shake, 21, 74 + shake, WHITE);
+  part(31, 69 + shake, 1, 1, now / 200 % 2 ? RED : YUZU);  // buttons
+  part(34, 73 + shake, 1, 1, LAVENDER);
+  part(15, 76 + shake, 5, 3, MUZZLE);  // paws
+  part(36, 76 + shake, 4, 3, MUZZLE);
+}
+
+void drawPopcorn() {
+  canvas.fillRect(sideX(25), 66, 19, GROUND_Y - 65, WHITE);
+  for (int a = 27; a <= 39; a += 6) canvas.fillRect(sideX(a), 66, 3, GROUND_Y - 65, RED);
+  const uint8_t pile[][2] = {{26, 64}, {30, 62}, {35, 63}, {40, 62},
+                             {43, 65}, {33, 59}, {38, 59}};
+  for (auto &p : pile) {
+    part(p[0], p[1], 3, 3, POPCORN);
+    partDot(p[0] - 1, p[1] - 1, WHITE);
+  }
+  // every few seconds a piece hops into its mouth
+  unsigned long t = millis() % 2800;
+  if (t < 500) {
+    float k = t / 500.0f;
+    part(31 - 6 * k, 58 - 5 * k - sin(k * PI) * 14, 2, 2, POPCORN);
+  }
+  part(23, 74, 5, 3, MUZZLE);
+}
+
+void drawSpeechBubble() {
+  partBox(22, 10, 37, 20, 8, WHITE);
+  canvas.fillTriangle(sideX(28), 29, sideX(36), 29, sideX(26), 36, WHITE);
+  int active = millis() / 300 % 4;
+  for (int i = 0; i < 3; i++) part(31 + 9 * i, i == active ? 17 : 20, 2, 2, GEAR);
+}
+
+void drawFloatingNotes() {
+  for (int i = 0; i < 2; i++) {
+    unsigned long t = (millis() + i * 1100) % 2200;
+    int x = (i == 0 ? 10 : 108) + (int)round(sin(t / 250.0) * 4);
+    drawNote(x, 56 - (int)(t / 55), i == 0 ? YUZU : LAVENDER);
+  }
+}
+
+// sitting down with whatever fits the activity, at any time of day
+void drawReaction(int reaction, int mood) {
+  unsigned long now = millis();
+  capyX = reaction == CODING || reaction == WORKING ? 46 : reaction == PICKING ? 54 : 50;
+  capyDir = 1;
+  capyLift = 0;
+
+  bool late = mood == SLEEPING || mood == SLEEPY;
+  int eyes = late ? EYES_HALF : EYES_OPEN;
+  if (now % 4000 < 150) eyes = EYES_CLOSED;
+  if ((reaction == WATCHING || reaction == PICKING) && now % 7000 > 4500) eyes = EYES_HAPPY;
+
+  drawGrass(mood);
+  fillOval(capyX, GROUND_Y, 26, 2, SHADOW);
+  drawSitting(eyes, 0);
+
+  const int hx = 5, hy = 46;  // where the head is when sitting
+  if (reaction == GAMING) {
+    drawHeadset(hx, hy, true);
+    drawController();
+  } else if (reaction == CODING || reaction == WORKING) {
+    drawGlasses(hx, hy);
+    drawLaptop(reaction == CODING);
+  } else if (reaction == WATCHING) {
+    drawPopcorn();
+  } else if (reaction == CHATTING) {
+    drawSpeechBubble();
+  } else {
+    drawHeadset(hx, hy, false);
+    drawFloatingNotes();
+  }
+}
+
+// a new song: dance before the lyrics appear
+void drawDance(int mood) {
+  unsigned long now = millis();
+  drawGrass(mood);
+  capyX = 64 + (int)round(sin(now / 400.0) * 8);
+  capyDir = now / 700 % 2 ? 1 : -1;
+  fillOval(capyX, GROUND_Y, 26, 2, SHADOW);
+  capyLift = round(abs(sin(now / 170.0)) * 6);
+  drawWalking(now / 80.0f, EYES_HAPPY);
+  drawHeadset(13, 52 - (int)(abs(sin(now / 80.0f)) * 1.5f), false);
+  capyLift = 0;
+  drawFloatingNotes();
+}
+
+void drawClock() {
+  // only while the PC is sending, so it never shows a stale time
+  if (clockText.length() == 0 || millis() - lastData > TIMEOUT_MS) return;
+
+  text.setFont(u8g2_font_logisoso32_tn);
+  drawCentered(124, clockText, WHITE);
+  text.setFont(u8g2_font_6x13_te);
+  drawCentered(140, dateText, GREY);
+
+  if (activity.length()) {
+    if (textWidth(activity) > SCREEN_W) text.setFont(u8g2_font_5x7_tf);
+    drawCentered(156, activity, LAVENDER);
+    text.setFont(u8g2_font_6x13_te);
+  }
+}
+
+// ---- voice commands ----
+const int VOICE_NONE = 0, LISTENING = 1, THINKING = 2, ANSWERED = 3;
+
+int voiceState() {
+  if (micRecording) return LISTENING;
+  if (answeredRecording != micStarted) {
+    return millis() - micStopped < THINK_MS ? THINKING : VOICE_NONE;
+  }
+  unsigned long showFor = answerLong ? LONG_ANSWER_MS : ANSWER_MS;
+  if (answeredAt && millis() - answeredAt < showFor) return ANSWERED;
+  return VOICE_NONE;
+}
+
+// Gemini's short answer, using the whole screen
+void drawLongAnswer() {
+  const int TOP = 29, LINE = 12, FIT = 11;
+  text.setFont(u8g2_font_6x13_te);
+  drawCentered(11, "Gemini says", CYAN);
+  canvas.drawFastHLine(0, 16, SCREEN_W, DARK);
+  String lines[MAX_LINES];
+  int count = min(wrapText(answer, SCREEN_W - 4, lines, MAX_LINES), FIT);
+  for (int i = 0; i < count; i++) drawText(2, TOP + i * LINE, lines[i], WHITE);
+  // a bar that runs out as the time to read does
+  unsigned long gone = min(millis() - answeredAt, LONG_ANSWER_MS);
+  canvas.fillRect(0, 158, SCREEN_W - SCREEN_W * gone / LONG_ANSWER_MS, 2, LAVENDER);
+}
+
+// the capybara listens with a headset on; takes over the screen for a moment
+void drawVoice(int state, int mood) {
+  unsigned long now = millis();
+  if (state == ANSWERED && answerLong) {
+    drawLongAnswer();
+    return;
+  }
+  drawSky(mood);
+  drawGrass(mood);
+  capyX = 50;
+  capyDir = 1;
+  capyLift = state == ANSWERED && answerGood ? round(abs(sin(now / 170.0)) * 5) : 0;
+  fillOval(capyX, GROUND_Y, 26, 2, SHADOW);
+  int eyes = now % 4000 < 150 ? EYES_CLOSED : EYES_OPEN;
+  if (state == ANSWERED) eyes = answerGood ? EYES_HAPPY : EYES_HALF;
+  drawSitting(eyes, 0);
+  drawHeadset(5, 46, true);
+  capyLift = 0;
+
+  text.setFont(u8g2_font_6x13_te);
+  if (state == LISTENING) {
+    drawCentered(116, "listening...", WHITE);
+    for (int i = 0; i < 9; i++) {  // bouncing sound bars
+      int h = 3 + abs(sin(now / 130.0 + i * 1.7)) * 20;
+      canvas.fillRoundRect(31 + 8 * i, 142 - h / 2, 4, h, 2, CYAN);
+    }
+  } else if (state == THINKING) {
+    drawCentered(116, "thinking...", WHITE);
+    int active = now / 300 % 3;
+    for (int i = 0; i < 3; i++) {
+      canvas.fillCircle(52 + 12 * i, i == active ? 137 : 141, 3, LAVENDER);
+    }
+  } else {
+    String lines[MAX_LINES];
+    int count = min(wrapText(answer, SCREEN_W - 4, lines, MAX_LINES), 3);
+    int y = 124 + (3 - count) * 7;
+    for (int i = 0; i < count; i++) {
+      drawCentered(y + i * 14, lines[i], answerGood ? to565({80, 230, 120}) : YUZU);
+    }
+  }
+}
+
+// asks the PC for the cover, in case it was lost or the board restarted
+void requestCover() {
+  if (haveCover || millis() - coverAsked < 2000) return;
+  coverAsked = millis();
+  Serial.println("?cover");
+}
+
+void setup() {
+  Serial.setRxBufferSize(16384);
+  Serial.setTxBufferSize(4096);
+  Serial.begin(460800);  // must match BAUD in companion.py
+  startMic();
+
+  tft.initR(SCREEN_TYPE);
+  tft.setSPISpeed(27000000);
+  tft.setRotation(ROTATION);
+  tft.fillScreen(BLACK);
+  defaultTheme();
+
+  text.begin(canvas);
+  text.setFontMode(1);  // letters don't paint a background
+  text.setFont(u8g2_font_6x13_te);  // includes accented letters
+}
+
+void loop() {
+  readSerial();
+  if (playing && millis() - lastData > TIMEOUT_MS) playing = false;
+
+  canvas.fillScreen(BLACK);
+  int voice = voiceState();
+  if (voice != VOICE_NONE) {
+    drawVoice(voice, currentMood());
+  } else if (playing && millis() - danceStart < DANCE_MS) {
+    requestCover();
+    int mood = currentMood();
+    drawSky(mood);
+    drawDance(mood);
+    drawTitle();
+    drawCentered(135, "new song!", WHITE);
+  } else if (playing) {
+    requestCover();
+    drawLyrics();
+  } else {
+    int mood = currentMood();
+    int reaction = currentReaction();
+    drawSky(mood);
+    if (reaction == NOTHING) drawCapybara(mood);
+    else drawReaction(reaction, mood);
+    drawClock();
+  }
+  tft.drawRGBBitmap(0, 0, canvas.getBuffer(), SCREEN_W, SCREEN_H);
+  readSerial();
+}

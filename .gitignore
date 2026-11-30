@@ -1,0 +1,11 @@
+# private: never commit these
+gemini_key.txt
+last_command.wav
+*.wav
+*.log
+
+# generated
+.venv/
+__pycache__/
+build/
+backup-*/
