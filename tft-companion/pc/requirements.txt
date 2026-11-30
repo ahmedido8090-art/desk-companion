@@ -7,3 +7,4 @@ winrt-Windows.Storage.Streams
 Pillow
 faster-whisper
 numpy
+pycaw

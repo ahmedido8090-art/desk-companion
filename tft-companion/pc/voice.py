@@ -5,6 +5,8 @@
   search spotify for <song>  (shows the results in Spotify)
   next song, previous song, pause, resume      (Spotify)
   ask gemini <question>      (full answer in Chrome, short one on the screen)
+  volume 40, volume up/down, mute, unmute      (the whole PC)
+  set <app> volume to 30, turn <app> down, mute <app>
 
 python voice.py --list            show every app that can be opened
 python voice.py "open steam"      show what a phrase would open (does nothing)
@@ -24,6 +26,7 @@ import numpy as np
 
 import actions
 import gemini
+import volume
 from actions import FORCE_CLOSE as FORCE
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -253,6 +256,9 @@ def parse_command(heard):
     search = parse_search(heard)
     if search:
         return "search", search
+    sound = volume.parse_volume(phrase)
+    if sound:
+        return "volume", sound
     closing = re.fullmatch(r"(?:close|quit|exit|shut down) (?:(?:the|my) )?(.+?)"
                            r"(?: (?:app|application|game|for me))*", phrase)
     if closing:
@@ -338,6 +344,27 @@ def close_app(wanted, apps):
     if not all(sent):  # for example an app running as administrator
         return False, f"couldn't close {label}"
     return True, f"Closing {label}"
+
+
+def set_volume(command, apps):
+    """-> (screen message kind, text)"""
+    target, action, amount = command
+    if amount is not None and not 0 <= amount <= 100:
+        return False, "volume goes from 0 to 100"
+    if target is None:
+        return volume.change_main(action, amount)
+    if target in ("mic", "microphone"):
+        return False, "I can't change the mic"
+    installed, _ = match_app(target, apps)
+    nicknames = {squash(k): v for k, v in read_settings().get("nicknames", {}).items()}
+    names = [n for n in (target, installed, nicknames.get(squash(target))) if n]
+    label = installed or target.title()
+    chosen = volume.pick_sessions(names, volume.audio_sessions(), close_score,
+                                  squash, actions.open_windows())
+    if not chosen:
+        return False, f"no sound from {label} yet"
+    print(f"Voice: volume of {chosen[0][1]} ({len(chosen)} slider(s))")
+    return volume.change_app(label, chosen, action, amount)
 
 
 def launch(target):
@@ -429,7 +456,8 @@ class Voice:
                   "VALORANT", "Visual Studio Code", "OBS Studio", "Epic Games",
                   "Riot Client", "Modrinth", "ARC Raiders", "Apex Legends",
                   "Playnite", "Calculator", "Notepad", "Settings", "File Explorer"]
-        return ("Next song. Pause. Resume. Search for cat videos. "
+        return ("Volume up. Set Spotify volume to 30. Mute Discord. "
+                "Next song. Pause. Resume. Search for cat videos. "
                 "Search Spotify for a song. Ask Gemini a question. Close Discord. "
                 "Commands like: open " + ", open ".join((names + common)[:30]) + ".")
 
@@ -464,6 +492,13 @@ class Voice:
         if kind == "music":
             print("Voice: music", wanted)
             return actions.music(wanted)
+        if kind == "volume":
+            print("Voice: volume", wanted)
+            try:
+                return set_volume(wanted, self.apps)
+            except Exception as error:  # Windows audio errors come in many kinds
+                print("Voice: volume failed:", repr(error))
+                return False, "couldn't change volume"
         if kind == "search":
             query, site, browser = wanted
             print(f"Voice: searching {site} for '{query}' (browser: {browser})")

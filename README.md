@@ -84,6 +84,14 @@ Hold the button, speak, let go. Speech is recognised on your PC
 | search Spotify for *song* | Shows the results in Spotify |
 | next song, previous song, pause, resume | Controls Spotify |
 | ask Gemini *question* | Full answer in Chrome, short one on the screen |
+| volume 40, volume up, volume down by 20, max volume | Changes the PC's main volume |
+| mute, unmute | Mutes or restores the PC's sound |
+| set Spotify volume to 30, turn Discord up, mute Chrome | Changes one app's Volume Mixer slider |
+
+Volume steps are 10 points unless you say another amount. Raising or setting a
+volume also unmutes it. An app can only be changed once Windows has an audio
+control for it, so play something in it first if it isn't found. The screen shows
+a volume bar.
 
 Newly installed apps are found automatically: the list is rescanned when an app
 isn't found. Add nicknames or other programs in `pc/apps.json`.

@@ -237,11 +237,13 @@ const unsigned long THINK_MS = 40000;  // give up waiting for an answer
 String answer;
 bool answerGood = false;
 bool answerLong = false;
+int answerLevel = -1;  // 0..100 draws a volume bar, -1 = no bar
 unsigned long answeredAt = 0;       // 0 = nothing to show
 unsigned long answeredRecording = 0;  // which recording has been answered
 
 // Tab separated messages:
-//   V  kind (0 failed, 1 done, 2 long answer)  text to show (empty = clear)
+//   V  kind (0 failed, 1 done, 2 long answer, 3 volume)  text (empty = clear)
+//      for volume the text is "percent label"
 //   I clock  date  activity (may be empty)
 //   P  title  position(s)  length(s)  line elapsed(ms)  line length(ms)  lyric
 //   A  album cover, 4 hex digits per pixel (belongs to the song in the last P)
@@ -280,6 +282,12 @@ void handleMessage() {
     answerGood = f[1] == "1";
     answerLong = f[1] == "2";
     answer = f[2];
+    answerLevel = -1;
+    if (f[1] == "3") {
+      answerGood = true;
+      answerLevel = constrain((int)answer.toInt(), 0, 100);
+      answer = answer.substring(answer.indexOf(' ') + 1);
+    }
     answeredAt = answer.length() ? max(millis(), 1UL) : 0;
     answeredRecording = micStarted;
     return;
@@ -1098,6 +1106,14 @@ void drawVoice(int state, int mood) {
     int active = now / 300 % 3;
     for (int i = 0; i < 3; i++) {
       canvas.fillCircle(52 + 12 * i, i == active ? 137 : 141, 3, LAVENDER);
+    }
+  } else if (answerLevel >= 0) {
+    String lines[MAX_LINES];
+    int count = min(wrapText(answer, SCREEN_W - 4, lines, MAX_LINES), 2);
+    for (int i = 0; i < count; i++) drawCentered(116 + i * 13, lines[i], WHITE);
+    canvas.drawRoundRect(12, 140, 104, 12, 4, GREY);
+    if (answerLevel > 0) {
+      canvas.fillRoundRect(14, 142, max(answerLevel, 4), 8, 3, to565({80, 230, 120}));
     }
   } else {
     String lines[MAX_LINES];
