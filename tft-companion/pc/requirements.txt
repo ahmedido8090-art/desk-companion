@@ -8,3 +8,4 @@ Pillow
 faster-whisper
 numpy
 pycaw
+yt-dlp

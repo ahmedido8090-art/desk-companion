@@ -47,6 +47,9 @@ const int COVER_SIZE = 88;  // must match COVER_SIZE in companion.py
 const int COVER_PIXELS = COVER_SIZE * COVER_SIZE;
 const int COVER_CHARS = 2 + 4 * COVER_PIXELS;  // "A\t" + 4 hex digits per pixel
 const int RX_LIMIT = COVER_CHARS + 1;
+const int TITLE_Y = 103;        // baseline of "song - artist" above the lyrics
+const int BIG_COVER_SIZE = 120;  // used when there are no lyrics
+const int BIG_TITLE_Y = 139;
 
 uint16_t cover[COVER_PIXELS];
 bool haveCover = false;
@@ -246,6 +249,7 @@ unsigned long answeredRecording = 0;  // which recording has been answered
 //      for volume the text is "percent label"
 //   I clock  date  activity (may be empty)
 //   P  title  position(s)  length(s)  line elapsed(ms)  line length(ms)  lyric
+//      (an empty lyric means "no lyrics here": the cover is shown big)
 //   A  album cover, 4 hex digits per pixel (belongs to the song in the last P)
 // The board sends "?cover" back when it needs the cover.
 int hexValue(char c) {
@@ -359,20 +363,51 @@ void drawNote(int x, int y, uint16_t color) {
   canvas.drawLine(x + 3, y - 12, x + 8, y - 8, color);
 }
 
-void drawCover() {
-  int x = (SCREEN_W - COVER_SIZE) / 2;
+// one colour channel of the point between four neighbouring cover pixels
+// (fx and fy go from 0 to 255: how far towards the right and lower neighbours)
+int mix4(int a, int b, int c, int d, int fx, int fy) {
+  int top = a * (256 - fx) + b * fx;
+  int bottom = c * (256 - fx) + d * fx;
+  return (top * (256 - fy) + bottom * fy + 32768) >> 16;
+}
+
+// the cover stretched to size x size, smoothed so it doesn't look blocky
+void drawStretchedCover(int left, int top, int size) {
+  uint16_t *screen = canvas.getBuffer();
+  const long step = ((COVER_SIZE - 1) * 256L) / (size - 1);
+  for (int row = 0; row < size; row++) {
+    long v = row * step;
+    int y0 = v >> 8, fy = v & 255;
+    int y1 = min(y0 + 1, COVER_SIZE - 1);
+    for (int column = 0; column < size; column++) {
+      long u = column * step;
+      int x0 = u >> 8, fx = u & 255;
+      int x1 = min(x0 + 1, COVER_SIZE - 1);
+      uint16_t a = cover[y0 * COVER_SIZE + x0], b = cover[y0 * COVER_SIZE + x1];
+      uint16_t c = cover[y1 * COVER_SIZE + x0], d = cover[y1 * COVER_SIZE + x1];
+      int r = mix4(a >> 11, b >> 11, c >> 11, d >> 11, fx, fy);
+      int g = mix4((a >> 5) & 63, (b >> 5) & 63, (c >> 5) & 63, (d >> 5) & 63, fx, fy);
+      int blue = mix4(a & 31, b & 31, c & 31, d & 31, fx, fy);
+      screen[(top + row) * SCREEN_W + left + column] = (r << 11) | (g << 5) | blue;
+    }
+  }
+}
+
+void drawCover(int size) {
+  int x = (SCREEN_W - size) / 2;
   int y = 2;
-  if (haveCover) {
+  if (!haveCover) {
+    canvas.drawRect(x, y, size, size, DARK);
+    drawNote(x + size / 2 - 3, y + size / 2 + 6, GREY);
+  } else if (size == COVER_SIZE) {
     canvas.drawRGBBitmap(x, y, cover, COVER_SIZE, COVER_SIZE);
   } else {
-    canvas.drawRect(x, y, COVER_SIZE, COVER_SIZE, DARK);
-    drawNote(x + COVER_SIZE / 2 - 3, y + COVER_SIZE / 2 + 6, GREY);
+    drawStretchedCover(x, y, size);
   }
 }
 
 // "song - artist", scrolls if it doesn't fit
-void drawTitle() {
-  const int y = 103;
+void drawTitle(int y) {
   int w = textWidth(title);
   if (w <= SCREEN_W) {
     drawCentered(y, title, to565(themeAccent));
@@ -383,7 +418,7 @@ void drawTitle() {
     drawText(-offset, y, title, to565(themeAccent));
     drawText(-offset + w + gap, y, title, to565(themeAccent));
   }
-  canvas.drawFastHLine(0, 108, SCREEN_W, to565(themeDim));
+  canvas.drawFastHLine(0, y + 5, SCREEN_W, to565(themeDim));
 }
 
 // fades the lyric colour in, from black (0) to full (1)
@@ -495,9 +530,14 @@ void drawPlayerBackground() {
 
 void drawLyrics() {
   drawPlayerBackground();
-  drawCover();
-  drawTitle();
-  drawLyricLines();
+  if (lyric.length() == 0) {  // no lyrics at all (YouTube): a big cover instead
+    drawCover(BIG_COVER_SIZE);
+    drawTitle(BIG_TITLE_Y);
+  } else {
+    drawCover(COVER_SIZE);
+    drawTitle(TITLE_Y);
+    drawLyricLines();
+  }
   drawSongTime();
 }
 
@@ -615,6 +655,7 @@ void drawSky(int mood) {
 
 // The capybara is drawn side-on. Sideways positions are measured from capyX and
 // mirrored when it faces left; capyLift raises the whole animal for a hop.
+const char *const PET_NAME = "Mayoy";  // the capybara
 int capyX = 60;
 int capyDir = 1;  // 1 = facing right, -1 = facing left
 int capyLift = 0;
@@ -861,7 +902,7 @@ void drawCapybara(int mood) {
 
 // ---- reactions to what you're doing on the PC ----
 const int NOTHING = 0, GAMING = 1, CODING = 2, WORKING = 3, WATCHING = 4, CHATTING = 5,
-          PICKING = 6;
+          PICKING = 6, BROWSING = 7;
 const unsigned long SETTLE_MS = 1500;  // ignores quick switches between windows
 
 const uint16_t GEAR = 0x3188;
@@ -870,17 +911,35 @@ const uint16_t SILVER = 0xAD57;
 const uint16_t RED = 0xE1E7;
 const uint16_t POPCORN = 0xFF52;
 
-// matches the texts from ACTIVITIES in companion.py
-int reactionFor(const String &what) {
-  if (what.startsWith("playing") || what.startsWith("in the League")) return GAMING;
-  if (what.startsWith("coding") || what.startsWith("in the terminal")) return CODING;
-  if (what.startsWith("writing") || what.startsWith("working") ||
-      what.startsWith("making") || what.startsWith("taking")) {
-    return WORKING;
+// matches how the texts from activity.py on the PC begin
+bool startsWithAny(const String &what, const char *const *beginnings, int count) {
+  for (int i = 0; i < count; i++) {
+    if (what.startsWith(beginnings[i])) return true;
   }
-  if (what.startsWith("watching")) return WATCHING;
-  if (what.startsWith("chatting")) return CHATTING;
-  if (what.startsWith("picking")) return PICKING;
+  return false;
+}
+
+#define STARTS(what, list) startsWithAny(what, list, sizeof(list) / sizeof(list[0]))
+
+int reactionFor(const String &what) {
+  static const char *const games[] = {"playing", "in the League", "in the Riot"};
+  static const char *const code[] = {"coding", "in the terminal", "modding"};
+  static const char *const work[] = {"writing", "working", "making", "taking",
+      "editing", "designing", "drawing", "building", "reading", "studying",
+      "emailing", "planning"};
+  static const char *const watch[] = {"watching"};
+  static const char *const chat[] = {"chatting", "in a ", "recording", "streaming"};
+  static const char *const music[] = {"picking a song", "listening"};
+  static const char *const browse[] = {"browsing", "scrolling", "asking", "checking",
+      "downloading", "unzipping", "looking", "doing", "picking", "tweaking",
+      "tuning", "setting", "lowering", "remote"};
+  if (STARTS(what, games)) return GAMING;
+  if (STARTS(what, code)) return CODING;
+  if (STARTS(what, work)) return WORKING;
+  if (STARTS(what, watch)) return WATCHING;
+  if (STARTS(what, chat)) return CHATTING;
+  if (STARTS(what, music)) return PICKING;
+  if (STARTS(what, browse)) return BROWSING;
   return NOTHING;
 }
 
@@ -979,7 +1038,8 @@ void drawFloatingNotes() {
 // sitting down with whatever fits the activity, at any time of day
 void drawReaction(int reaction, int mood) {
   unsigned long now = millis();
-  capyX = reaction == CODING || reaction == WORKING ? 46 : reaction == PICKING ? 54 : 50;
+  bool laptop = reaction == CODING || reaction == WORKING || reaction == BROWSING;
+  capyX = laptop ? 46 : reaction == PICKING ? 54 : 50;
   capyDir = 1;
   capyLift = 0;
 
@@ -999,6 +1059,8 @@ void drawReaction(int reaction, int mood) {
   } else if (reaction == CODING || reaction == WORKING) {
     drawGlasses(hx, hy);
     drawLaptop(reaction == CODING);
+  } else if (reaction == BROWSING) {
+    drawLaptop(false);  // no glasses: just looking around
   } else if (reaction == WATCHING) {
     drawPopcorn();
   } else if (reaction == CHATTING) {
@@ -1096,13 +1158,13 @@ void drawVoice(int state, int mood) {
 
   text.setFont(u8g2_font_6x13_te);
   if (state == LISTENING) {
-    drawCentered(116, "listening...", WHITE);
+    drawCentered(116, String(PET_NAME) + " is listening", WHITE);
     for (int i = 0; i < 9; i++) {  // bouncing sound bars
       int h = 3 + abs(sin(now / 130.0 + i * 1.7)) * 20;
       canvas.fillRoundRect(31 + 8 * i, 142 - h / 2, 4, h, 2, CYAN);
     }
   } else if (state == THINKING) {
-    drawCentered(116, "thinking...", WHITE);
+    drawCentered(116, String(PET_NAME) + " is thinking", WHITE);
     int active = now / 300 % 3;
     for (int i = 0; i < 3; i++) {
       canvas.fillCircle(52 + 12 * i, i == active ? 137 : 141, 3, LAVENDER);
@@ -1162,7 +1224,7 @@ void loop() {
     int mood = currentMood();
     drawSky(mood);
     drawDance(mood);
-    drawTitle();
+    drawTitle(TITLE_Y);
     drawCentered(135, "new song!", WHITE);
   } else if (playing) {
     requestCover();

@@ -7,6 +7,7 @@ change_volume(...) -> (kind, text) for the companion's screen
 """
 import os
 import re
+import sys
 
 import actions
 
@@ -98,12 +99,19 @@ def parse_volume(phrase):
 
 
 def start_com():
-    """Windows audio needs this once on every thread that uses it."""
+    """Windows audio needs this once on every thread that uses it.
+
+    It must be the "multithreaded" mode. comtypes picks the other one by default,
+    and in that mode Windows never answers our requests about the playing song,
+    so the companion freezes.
+    """
+    if not hasattr(sys, "coinit_flags"):
+        sys.coinit_flags = 0  # multithreaded; read when comtypes is first imported
     import comtypes
     try:
-        comtypes.CoInitialize()
+        comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
     except OSError:
-        pass  # already started in the other mode, which works too
+        pass  # this thread was already started in another mode
 
 
 def main_volume():

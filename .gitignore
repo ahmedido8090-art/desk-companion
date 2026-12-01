@@ -3,6 +3,7 @@ gemini_key.txt
 last_command.wav
 *.wav
 *.log
+audio_state.json
 
 # generated
 .venv/

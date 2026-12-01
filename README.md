@@ -78,11 +78,15 @@ Hold the button, speak, let go. Speech is recognised on your PC
 
 | Say | What happens |
 |---|---|
-| open / launch / start / play *app* | Opens it (Start menu, desktop, Steam games) |
+| open / launch / start / play *app* | Opens it (Start menu, desktop, Steam, Riot and Epic games) |
+| play *song* on YouTube | Plays it in your default browser |
+| play *song* on my speaker | Connects the Bluetooth speaker, switches to it and plays the song from YouTube |
+| switch to speaker | Moves the sound to the Bluetooth speaker |
+| switch back to headphones | Returns to the output used before the speaker |
 | close / quit *app* | Closes it |
 | search for *words* | Google search; also "... on YouTube" |
 | search Spotify for *song* | Shows the results in Spotify |
-| next song, previous song, pause, resume | Controls Spotify |
+| next song, previous song, pause, resume | Controls Spotify or the YouTube song you asked for |
 | ask Gemini *question* | Full answer in Chrome, short one on the screen |
 | volume 40, volume up, volume down by 20, max volume | Changes the PC's main volume |
 | mute, unmute | Mutes or restores the PC's sound |
@@ -103,6 +107,38 @@ Notes:
 - "Ask Gemini" types into Chrome and presses Enter, only when Gemini is in front.
   You need to be signed in.
 
+### YouTube songs (TFT version)
+
+No Spotify Premium or YouTube API key is needed;
+[yt-dlp](https://github.com/yt-dlp/yt-dlp) is used only to search. Official audio
+and lyric uploads are preferred. For a song you asked for by voice, the screen
+shows a large cover with the title and progress bar, **without lyrics**, because
+YouTube uploads are timed too differently. If the browser moves on to another
+video, the screen no longer follows it. Browser autoplay settings and adverts can
+affect playback.
+
+### Bluetooth speaker (TFT version)
+
+The sound goes from the PC to the speaker, not through the ESP32, so the PC needs
+Bluetooth. Pair the speaker in Windows first. Then add its name, as Windows shows
+it in brackets (for example "Headphones (MT)" is `MT`), to `pc/apps.json`:
+
+```json
+"speaker": "MT"
+```
+
+Optional settings in the same file:
+
+- `"headphones"`: the full output name to fall back to when no earlier output is
+  remembered, or it isn't available. Default:
+  `"Headphones (High Definition Audio Device)"`.
+- `"speaker_delay"`: how many seconds Spotify lyrics are held back while the
+  speaker is in use (default 1.0).
+
+The earlier output is saved in `pc/audio_state.json`, which git ignores. Switching
+to the speaker leaves the Windows calls output alone, and apps set to a specific
+output keep it. `python speaker.py` lists the outputs.
+
 ### Gemini short answers (optional)
 
 Create a key in [Google AI Studio](https://aistudio.google.com/apikey) and save
@@ -114,5 +150,6 @@ Chrome, doesn't use web search, and can be wrong or out of date.
 
 Sound is sent to the PC only while the button is held (plus a moment after). The
 latest recording is kept in `pc/last_command.wav`, and `pc/companion.log` records
-what was heard. Searches and Gemini questions are sent to those services. Lyrics
+what was heard. Searches (including YouTube song requests) and Gemini questions
+are sent to those services. Lyrics
 come from [lrclib.net](https://lrclib.net).

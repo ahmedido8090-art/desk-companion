@@ -3,7 +3,10 @@
   close <app>            (also quit, exit)
   search for <words>     (also google, look up; "... on youtube")
   search spotify for <song>  (shows the results in Spotify)
-  next song, previous song, pause, resume      (Spotify)
+  next song, previous song, pause, resume      (Spotify or the YouTube song)
+  play <song> on youtube
+  play <song> on my speaker  (connects the speaker and plays through it)
+  switch to speaker, switch back to headphones
   ask gemini <question>      (full answer in Chrome, short one on the screen)
   volume 40, volume up/down, mute, unmute      (the whole PC)
   set <app> volume to 30, turn <app> down, mute <app>
@@ -26,7 +29,10 @@ import numpy as np
 
 import actions
 import gemini
+import library
+import speaker
 import volume
+import youtube
 from actions import FORCE_CLOSE as FORCE
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -36,6 +42,28 @@ MODEL = "small.en"  # "base.en" is faster, but gets more names wrong
 RATE = 16000
 VERBS = ("open up", "open", "launch", "start up", "start", "run", "play")
 MIN_SCORE = 0.76  # below this nothing is opened
+
+# what people call games, and mishearings; apps.json nicknames override these
+GAME_NICKNAMES = {
+    "final": "THE FINALS",
+    "finals": "THE FINALS",
+    "league": "League of Legends",
+    "lol": "League of Legends",
+    "val": "VALORANT",
+    "valo": "VALORANT",
+    "tft": "Teamfight Tactics",
+    "team fight tactics": "Teamfight Tactics",
+    "cs": "Counter-Strike 2",
+    "cs2": "Counter-Strike 2",
+    "cs 2": "Counter-Strike 2",
+    "cs two": "Counter-Strike 2",
+    "counter strike": "Counter-Strike 2",
+    "apex": "Apex Legends",
+    "arc": "ARC Raiders",
+    "l4d2": "Left 4 Dead 2",
+    "left for dead 2": "Left 4 Dead 2",
+    "bg3": "Baldur's Gate 3",
+}
 
 # never opened by voice: uninstallers, manuals, links and the like
 JUNK = re.compile(
@@ -91,42 +119,22 @@ def desktop_apps():
     return apps
 
 
-def steam_games():
-    try:
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
-            steam = winreg.QueryValueEx(key, "SteamPath")[0]
-        with open(os.path.join(steam, "steamapps", "libraryfolders.vdf"),
-                  encoding="utf-8", errors="replace") as file:
-            libraries = re.findall(r'"path"\s+"([^"]+)"', file.read())
-    except OSError:
-        return {}
-    apps = {}
-    for library in libraries:
-        folder = os.path.join(library.replace("\\\\", "\\"), "steamapps")
-        if not os.path.isdir(folder):
-            continue
-        for file in os.listdir(folder):
-            if not re.fullmatch(r"appmanifest_\d+\.acf", file):
-                continue
-            try:
-                with open(os.path.join(folder, file), encoding="utf-8",
-                          errors="replace") as manifest:
-                    text = manifest.read()
-            except OSError:
-                continue
-            number = re.search(r'"appid"\s+"(\d+)"', text)
-            name = re.search(r'"name"\s+"([^"]+)"', text)
-            if number and name and not re.search(
-                    r"redistributable|proton|steam linux|steamvr", name[1], re.I):
-                apps[name[1]] = "steam://rungameid/" + number[1]
-    return apps
+def installed_games():
+    """Steam, Riot and Epic games. These win over shortcuts of the same name."""
+    return {g["name"]: g["target"] for g in library.all_games(fresh=True)}
+
+
+def nickname_list():
+    """Built-in short names for games; the ones in apps.json come first."""
+    both = dict(GAME_NICKNAMES)
+    both.update(read_settings().get("nicknames", {}))
+    return {squash(k): v for k, v in both.items()}
 
 
 def find_apps():
     """Return {name: target}. The same app found twice is listed once."""
     found = {}
-    for source in (steam_games, desktop_apps, start_menu_apps):
+    for source in (desktop_apps, start_menu_apps, installed_games):
         try:
             for name, target in source().items():
                 if not JUNK.search(name):
@@ -180,7 +188,7 @@ def score(wanted, name):
 
 def match_app(wanted, apps):
     """Return (name, score) of the best app, or (None, best score)."""
-    nicknames = {squash(k): v for k, v in read_settings().get("nicknames", {}).items()}
+    nicknames = nickname_list()
     nickname = nicknames.get(squash(wanted))
     if nickname:
         wanted = nickname
@@ -241,8 +249,54 @@ def parse_gemini(heard):
     return found[1].strip(' "') or None if found else None
 
 
+def parse_youtube(heard):
+    """'Play Blinding Lights on my speaker.' -> ('Blinding Lights', True), else None.
+
+    The second value says whether the speaker was asked for.
+    """
+    text = re.sub(POLITE, "", heard.strip(), flags=re.I).rstrip(" .!?")
+    text = re.sub(r"[ ,]+(please|for me)$", "", text, flags=re.I)
+    found = re.match(
+        r"(?:play|put on)\b[ ,:]*(?:me )?(.+?)[ ,.]+(?:on|in|from|through|to) "
+        r"(?:(?:my|the) )?((?:bluetooth )?speakers?|you ?tube)$", text, re.I)
+    if not found:
+        return None
+    # "play X on youtube on my speaker" names both
+    song = re.sub(r"[ ,.]+(?:on|from) you ?tube$", "", found[1], flags=re.I)
+    song = song.strip(' ,"')
+    return (song, "speaker" in found[2].lower()) if song else None
+
+
+def parse_output(phrase):
+    """'switch back to headphones' -> 'back', 'switch to speaker' -> 'speaker'."""
+    if re.fullmatch(
+            r"(?:(?:switch|go|change|move|swap)(?: (?:the )?(?:sound|audio))?"
+            r"(?: back)? (?:to|on) (?:(?:my|the) )?(?:head ?phones?|headset)|"
+            r"(?:switch|go|change|swap) back)", phrase):
+        return "back"
+    if re.fullmatch(
+            r"(?:switch|go|change|move|swap|connect)(?: (?:the )?(?:sound|audio))?"
+            r"(?: back)?(?: (?:to|on))? (?:(?:my|the) )?(?:bluetooth )?speakers?",
+            phrase):
+        return "speaker"
+    return None
+
+
+def play_song(song, on_speaker):
+    """'play <song> on my speaker / on youtube' -> screen message."""
+    if on_speaker:
+        worked, message = speaker.use_speaker()
+        if not worked:
+            return worked, message
+    # "play music on my speaker" names no song: carry on with what was on
+    if re.fullmatch(r"(?:(?:the|my|some) )?(?:music|song|it|this)",
+                    " ".join(words(song))):
+        return actions.music("play")
+    return youtube.play(song)
+
+
 def parse_command(heard):
-    """-> ("gemini", question), ("music", action),
+    """-> ("youtube", song), ("gemini", question), ("music", action),
     ("search", (query, site, browser)), ("close", name), ("open", name) or None."""
     question = parse_gemini(heard)
     if question:
@@ -253,6 +307,12 @@ def parse_command(heard):
     for action, pattern in MUSIC.items():
         if re.fullmatch(pattern, phrase):
             return "music", action
+    output = parse_output(phrase)
+    if output:
+        return "output", output
+    song = parse_youtube(heard)
+    if song:
+        return "youtube", song
     search = parse_search(heard)
     if search:
         return "search", search
@@ -285,6 +345,9 @@ def find_windows(names, windows):
     for window in windows:
         _, title, exe, path = window
         points = 0.0
+        game = library.game_for(path)
+        if game and squash(game) in [squash(name) for name in names]:
+            points = 0.98
         # titles must match exactly: a web page about Steam is not Steam
         for part in (title, re.split(r" [-–—] ", title)[-1]):
             if squash(part) in [squash(name) for name in names]:
@@ -307,7 +370,7 @@ def find_windows(names, windows):
 def close_app(wanted, apps):
     """-> (worked?, message for the screen)"""
     installed, _ = match_app(wanted, apps)
-    nicknames = {squash(k): v for k, v in read_settings().get("nicknames", {}).items()}
+    nicknames = nickname_list()
     names = [n for n in (wanted, installed, nicknames.get(squash(wanted))) if n]
     label = installed or wanted
     if squash(label) in ("fileexplorer", "files"):
@@ -356,7 +419,7 @@ def set_volume(command, apps):
     if target in ("mic", "microphone"):
         return False, "I can't change the mic"
     installed, _ = match_app(target, apps)
-    nicknames = {squash(k): v for k, v in read_settings().get("nicknames", {}).items()}
+    nicknames = nickname_list()
     names = [n for n in (target, installed, nicknames.get(squash(target))) if n]
     label = installed or target.title()
     chosen = volume.pick_sessions(names, volume.audio_sessions(), close_score,
@@ -368,7 +431,9 @@ def set_volume(command, apps):
 
 
 def launch(target):
-    if target.startswith("shell:"):
+    if target.startswith("riot:"):
+        library.launch_riot(target[len("riot:"):])
+    elif target.startswith("shell:"):
         subprocess.Popen(["explorer.exe", target])
     else:
         os.startfile(target)
@@ -452,14 +517,25 @@ class Voice:
         """Names the recogniser should expect (it only has room for a few)."""
         settings = read_settings()
         names = list(settings.get("nicknames", {})) + list(settings.get("extra_apps", {}))
+        # the games played most recently; not the desktop toys
+        recent = sorted(library.all_games(), key=lambda g: -g["played"])
+        games = list(dict.fromkeys(
+            g["name"] for g in recent
+            if not re.search(r"wallpaper|bongo|task bar", g["name"], re.I)))
+        games = list(dict.fromkeys(
+            ["THE FINALS", "League of Legends", "VALORANT"] + games))[:12]
         common = ["Steam", "Discord", "Spotify", "Google Chrome", "Opera GX",
                   "VALORANT", "Visual Studio Code", "OBS Studio", "Epic Games",
                   "Riot Client", "Modrinth", "ARC Raiders", "Apex Legends",
                   "Playnite", "Calculator", "Notepad", "Settings", "File Explorer"]
+        others = [n for n in dict.fromkeys(names + common) if n not in games]
         return ("Volume up. Set Spotify volume to 30. Mute Discord. "
                 "Next song. Pause. Resume. Search for cat videos. "
                 "Search Spotify for a song. Ask Gemini a question. Close Discord. "
-                "Commands like: open " + ", open ".join((names + common)[:30]) + ".")
+                "Play Blinding Lights on my speaker. Play a song on YouTube. "
+                "Switch back to headphones. Switch to speaker. "
+                "Commands like: open " + ", open ".join(others[:16]) + ". "
+                "Play " + ", play ".join(reversed(games)) + ".")
 
     def transcribe(self, audio):
         segments, _ = self.model.transcribe(
@@ -489,6 +565,18 @@ class Voice:
         if kind == "gemini":
             print(f"Voice: asking Gemini '{wanted}'")
             return ask_gemini(wanted)
+        if kind == "youtube":
+            print(f"Voice: YouTube song '{wanted[0]}' (speaker: {wanted[1]})")
+            return play_song(*wanted)
+        if kind == "output":
+            print("Voice: sound output:", wanted)
+            try:
+                if wanted == "speaker":
+                    return speaker.use_speaker()
+                return speaker.use_previous()
+            except Exception as error:  # Windows audio errors come in many kinds
+                print("Voice: switching failed:", repr(error))
+                return False, "couldn't switch sound"
         if kind == "music":
             print("Voice: music", wanted)
             return actions.music(wanted)

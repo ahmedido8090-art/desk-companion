@@ -10,6 +10,8 @@ import urllib.parse
 import webbrowser
 from ctypes import wintypes
 
+import youtube
+
 SEARCH_URLS = {
     "google": "https://www.google.com/search?q=",
     "youtube": "https://www.youtube.com/results?search_query=",
@@ -153,27 +155,40 @@ def ask_gemini(question):
 
 # ---- music ----
 
-async def spotify_control(action):
+async def media_control(action):
+    """-> (player's name, worked?) or None when there is nothing to control."""
     from winrt.windows.media.control import (
-        GlobalSystemMediaTransportControlsSessionManager as MediaManager)
+        GlobalSystemMediaTransportControlsSessionManager as MediaManager,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus)
     manager = await MediaManager.request_async()
-    for session in manager.get_sessions():
-        if "spotify" in session.source_app_user_model_id.lower():
-            method = {"next": session.try_skip_next_async,
-                      "previous": session.try_skip_previous_async,
-                      "pause": session.try_pause_async,
-                      "play": session.try_play_async}[action]
-            return bool(await method())
-    return None  # Spotify isn't running
+    players = []  # the YouTube song asked for comes before Spotify
+    video = await youtube.find_session(manager)
+    if video:
+        players.append(("YouTube", video))
+    players += [("Spotify", s) for s in manager.get_sessions()
+                if "spotify" in s.source_app_user_model_id.lower()]
+    if not players:
+        return None
+    # whichever is making sound right now wins
+    name, session = next(
+        (p for p in players
+         if p[1].get_playback_info().playback_status == PlaybackStatus.PLAYING),
+        players[0])
+    method = {"next": session.try_skip_next_async,
+              "previous": session.try_skip_previous_async,
+              "pause": session.try_pause_async,
+              "play": session.try_play_async}[action]
+    return name, bool(await method())
 
 
 def music(action):
     """-> (worked?, message for the screen)"""
-    worked = asyncio.run(spotify_control(action))
-    if worked is None:
-        return False, "Spotify isn't open"
+    result = asyncio.run(media_control(action))
+    if result is None:
+        return False, "no music is open"
+    name, worked = result
     if not worked:
-        return False, "Spotify said no"
+        return False, f"{name} said no"
     return True, {"next": "Next song", "previous": "Previous song",
                   "pause": "Music paused", "play": "Playing music"}[action]
 

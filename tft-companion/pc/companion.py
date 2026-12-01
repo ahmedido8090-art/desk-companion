@@ -16,7 +16,6 @@ import sys
 import threading
 import urllib.parse
 import urllib.request
-from ctypes import wintypes
 from datetime import datetime, timezone
 
 import serial
@@ -28,6 +27,10 @@ from winrt.windows.media.control import (
 )
 from winrt.windows.storage.streams import Buffer, InputStreamOptions
 
+import speaker
+import youtube
+from activity import activity_for, focused_window
+
 LYRIC_OFFSET = 0.3  # seconds; raise if lyrics feel late, lower if early
 USB_VENDORS = {0x10C4, 0x1A86, 0x0403, 0x303A}  # CP210x, CH340, FTDI, Espressif
 API = "https://lrclib.net/api/"
@@ -35,89 +38,21 @@ BAUD = 460800  # must match Serial.begin in companion.ino
 COVER_SIZE = 88  # must match COVER_SIZE in companion.ino
 
 
-MAX_ACTIVITY = 21  # characters that fit on the screen
-
-# What to show for the focused app. Keys are .exe names in lowercase (see Task
-# Manager -> Details). Add your own here, then restart the companion.
-ACTIVITIES = {
-    "league of legends.exe": "playing League of Legends",
-    "leagueclient.exe": "in the League client",
-    "leagueclientux.exe": "in the League client",
-    "valorant-win64-shipping.exe": "playing VALORANT",
-    "cs2.exe": "playing CS2",
-    "fortniteclient-win64-shipping.exe": "playing Fortnite",
-    "gta5.exe": "playing GTA V",
-    "rocketleague.exe": "playing Rocket League",
-    "javaw.exe": "playing Minecraft",
-    "minecraft.windows.exe": "playing Minecraft",
-    "robloxplayerbeta.exe": "playing Roblox",
-    "steam.exe": "browsing Steam",
-    "steamwebhelper.exe": "browsing Steam",
-    "chrome.exe": "browsing Chrome",
-    "msedge.exe": "browsing Edge",
-    "firefox.exe": "browsing Firefox",
-    "brave.exe": "browsing Brave",
-    "opera.exe": "browsing Opera",
-    "discord.exe": "chatting on Discord",
-    "code.exe": "coding in VS Code",
-    "windowsterminal.exe": "in the terminal",
-    "powershell.exe": "in the terminal",
-    "cmd.exe": "in the terminal",
-    "explorer.exe": "",  # desktop, taskbar, folders: just chill
-    "lockapp.exe": "",
-    "searchhost.exe": "",
-    "startmenuexperiencehost.exe": "",
-    "shellexperiencehost.exe": "",
-    "applicationframehost.exe": "",
-    "spotify.exe": "picking a song",
-    "obs64.exe": "using OBS",
-    "winword.exe": "writing in Word",
-    "excel.exe": "working in Excel",
-    "powerpnt.exe": "making slides",
-    "notepad.exe": "taking notes",
-    "vlc.exe": "watching VLC",
-}
-
-
-def focused_exe():
-    """File name of the app whose window is in focus, or "" if unknown."""
-    user32 = ctypes.WinDLL("user32")
-    kernel32 = ctypes.WinDLL("kernel32")
-    user32.GetForegroundWindow.restype = wintypes.HWND
-    user32.GetWindowThreadProcessId.argtypes = [
-        wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.QueryFullProcessImageNameW.argtypes = [
-        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
-        ctypes.POINTER(wintypes.DWORD)]
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-
-    window = user32.GetForegroundWindow()
-    if not window:
-        return ""
-    pid = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(window, ctypes.byref(pid))
-    process = kernel32.OpenProcess(0x1000, False, pid.value)  # query limited info
-    if not process:
-        return ""  # for example an app running as administrator
+def own_activities():
+    """Your own screen wording from apps.json, re-read when the file changes."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "apps.json")
     try:
-        path = ctypes.create_unicode_buffer(1024)
-        size = wintypes.DWORD(len(path))
-        if not kernel32.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(size)):
-            return ""
-        return os.path.basename(path.value)
-    finally:
-        kernel32.CloseHandle(process)
+        changed = os.path.getmtime(path)
+        if changed != own_activities.changed:
+            own_activities.changed = changed
+            with open(path, encoding="utf-8") as file:
+                own_activities.found = json.load(file).get("activities", {})
+    except (OSError, ValueError, AttributeError):
+        pass  # voice.py reports a broken apps.json
+    return own_activities.found
 
 
-def activity_for(exe):
-    if not exe:
-        return ""
-    label = ACTIVITIES.get(exe.lower())
-    if label is None:
-        label = "using " + os.path.splitext(exe)[0]
-    return label[:MAX_ACTIVITY]
+own_activities.changed, own_activities.found = None, {}
 
 
 def api_get(path, params):
@@ -174,9 +109,39 @@ async def read_spotify(manager):
     return None
 
 
-def encode_cover(data):
+async def read_youtube(manager):
+    """The same as read_spotify, for the song asked for on YouTube."""
+    session = await youtube.find_session(manager)
+    if session is None:
+        return None
+    if session.get_playback_info().playback_status != PlaybackStatus.PLAYING:
+        return None
+    media = await session.try_get_media_properties_async()
+    if not youtube.same_video(media.title):
+        return None  # the tab moved on to another video
+    timeline = session.get_timeline_properties()
+    age = (datetime.now(timezone.utc) - timeline.last_updated_time).total_seconds()
+    duration = timeline.end_time.total_seconds()
+    if youtube.is_advert(duration):
+        return None
+    position = timeline.position.total_seconds() + max(age, 0)
+    if duration:
+        position = min(position, duration)
+    return {
+        "title": youtube.wanted["title"],
+        "artist": youtube.wanted["artist"],
+        "position": position,
+        "duration": duration,
+        "thumbnail": media.thumbnail,
+        "youtube": True,
+    }
+
+
+def encode_cover(data, crop=False):
     """Turn a cover image into RGB565 pixels, as 4 hex digits each."""
     image = Image.open(io.BytesIO(data)).convert("RGB")
+    if crop:  # a wide video picture: the middle square is usually the cover
+        image = ImageOps.fit(image, (COVER_SIZE, COVER_SIZE), Image.Resampling.LANCZOS)
     # shrink the whole picture without cropping (padded if it isn't square)
     image = ImageOps.pad(image, (COVER_SIZE, COVER_SIZE), Image.Resampling.LANCZOS)
     image = image.filter(ImageFilter.UnsharpMask(radius=1, percent=60, threshold=0))
@@ -186,7 +151,7 @@ def encode_cover(data):
         for r, g, b in zip(pixels[0::3], pixels[1::3], pixels[2::3]))
 
 
-async def read_cover(thumbnail):
+async def read_cover(thumbnail, crop=False):
     """Return the encoded cover, or None if it isn't available."""
     if thumbnail is None:
         return None
@@ -194,7 +159,7 @@ async def read_cover(thumbnail):
         stream = await thumbnail.open_read_async()
         buffer = Buffer(stream.size)
         result = await stream.read_async(buffer, stream.size, InputStreamOptions.NONE)
-        return encode_cover(bytes(result))
+        return encode_cover(bytes(result), crop)
     except (OSError, ValueError):
         return None  # the lyrics still work without a cover
 
@@ -362,6 +327,8 @@ async def main():
     if not preview:
         threading.Thread(target=voice_worker, args=(recordings, answers),
                          daemon=True).start()
+        # for "switch back to headphones"
+        threading.Thread(target=speaker.watch, daemon=True).start()
 
     while True:
         if not preview and link is None:
@@ -381,14 +348,19 @@ async def main():
                 continue
 
         try:
-            now = await read_spotify(manager)
+            now = await read_spotify(manager) or await read_youtube(manager)
         except OSError:
-            now = None  # Spotify closed while we were reading it
+            now = None  # the player closed while we were reading it
 
         today = datetime.now()
+        try:
+            doing = activity_for(*focused_window(), own=own_activities())
+        except Exception as error:  # the lyrics must keep working
+            print("Activity failed:", repr(error))
+            doing = ""
         # used only when no music is playing, so Spotify always has priority
         message = (f"I\t{today:%H:%M}\t{today:%a} {today.day} {today:%b %Y}"
-                   f"\t{clean(activity_for(focused_exe()))}")
+                   f"\t{clean(doing)}")
         shown = message
         if now and now["title"]:
             key = (now["title"], now["artist"])
@@ -401,20 +373,27 @@ async def main():
             age = loop.time() - track_started
             if (cover is None or age < 6) and loop.time() - cover_read_at >= 1:
                 cover_read_at = loop.time()
-                latest = await read_cover(now["thumbnail"])
+                latest = await read_cover(now["thumbnail"], now.get("youtube", False))
                 if latest and latest != cover:
                     cover = latest
                     cover_pending = True  # send right away
             failed = (lyrics_task is not None and lyrics_task.done()
                       and lyrics_task.exception() is not None)
+            from_youtube = now.get("youtube", False)
             if key != track or (failed and loop.time() >= retry_at):
                 track = key
                 retry_at = loop.time() + 15
-                lyrics_task = asyncio.create_task(asyncio.to_thread(
-                    fetch_lyrics, now["title"], now["artist"], now["duration"]))
+                # no lyrics for YouTube: its uploads are timed too differently
+                lyrics_task = None if from_youtube else asyncio.create_task(
+                    asyncio.to_thread(fetch_lyrics, now["title"], now["artist"],
+                                      now["duration"]))
+            elif lyrics_task is None and not from_youtube:
+                track = None  # the same song moved to Spotify: look them up now
 
             elapsed_ms, length_ms = 0, 0
-            if not lyrics_task.done():
+            if from_youtube or lyrics_task is None:
+                lyric = ""  # empty: the board hides the lyrics and enlarges the cover
+            elif not lyrics_task.done():
                 lyric = "finding lyrics..."
             elif lyrics_task.exception() is not None:
                 lyric = "lyrics unavailable"
@@ -424,7 +403,7 @@ async def main():
                     lyric = "~ no lyrics, just vibes ~"
                 else:
                     lyric, elapsed_ms, length_ms = karaoke_line(
-                        lines, now["position"] + LYRIC_OFFSET)
+                        lines, now["position"] + LYRIC_OFFSET - speaker.lyric_delay())
 
             heading = clean(f'{now["title"]} - {now["artist"]}')
             message = "\t".join([
