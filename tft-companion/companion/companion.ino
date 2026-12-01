@@ -8,6 +8,7 @@
 #include <Adafruit_ST7735.h>
 #include <U8g2_for_Adafruit_GFX.h>
 #include "mic.h"  // push to talk: button, LED and microphone
+#include "poses.h"  // types for the capybara's movement
 
 const int CS_PIN = 5;
 const int DC_PIN = 21;   // "A0" on the screen
@@ -763,55 +764,173 @@ void drawCapyHead(int hx, int hy, int eyes, float yawn) {
   part(hx + 5, hy - 21, 3, 1, LEAF);
 }
 
-// lying down: evening and night
-void drawLoaf(int eyes, float yawn, int headY) {
-  int breath = round(1 + sin(millis() / 800.0));  // 0..2 pixels, slow
-  part(-9, 65 - breath, 28, 14 + breath, FUR);
-  part(-4, 74, 20, 4, BELLY);
-  drawFurMarks(-9, 65 - breath);
-  part(-22, 74, 9, 5, FUR_DARK);
-  drawCapyHead(14, headY, eyes, yawn);
-  part(13, 78, 6, 3, MUZZLE);
-  part(25, 78, 5, 2, MUZZLE);
+// ---- poses ----
+// Walking is the starting point; sit, stretch and loaf say how far (0..1) Mayoy
+// has moved into each of the other poses, so one can glide into the next.
+int headX = 13, headY = 52;  // where the head was last drawn, for headsets etc.
+
+float clip01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+
+float ease(float k) {
+  k = clip01(k);
+  return k * k * (3 - 2 * k);
 }
 
-void drawWalking(float phase, int eyes) {
-  int bob = abs(sin(phase)) * 1.5f;
-  // two far legs first (darker), then the two near ones
-  const int hips[] = {-15, 9, -21, 3};
-  const float offsets[] = {PI, 0, 0, PI};
-  for (int i = 0; i < 4; i++) {
-    int swing = round(sin(phase + offsets[i]) * 4);
-    int raise = round(max(0.0f, cosf(phase + offsets[i])) * 3);
-    drawLeg(hips[i], 68 - bob, hips[i] + swing, GROUND_Y - raise, i < 2 ? FUR_DARK : FUR);
+// 0 -> 1 -> 0, easing in at `start` and out before `end`
+float during(float t, float start, float end, float ramp) {
+  return ease((t - start) / ramp) * ease((end - t) / ramp);
+}
+
+// one number of the pose, given its value in each of the four
+int posed(const Shape &s, float walk, float sit, float stretch, float loaf) {
+  return lroundf(walk + (sit - walk) * s.sit + (stretch - walk) * s.stretch +
+                 (loaf - walk) * s.loaf);
+}
+
+// How one paw moves over a step (phase 0..1). On the ground it slides back
+// exactly as fast as Mayoy goes forward, then it lifts and swings ahead.
+const float PAW_REACH = 3;
+const float STEP_LENGTH = 4 * PAW_REACH;  // ground covered by one full step
+
+void pawStep(float phase, float weight, int &swing, int &raise) {
+  phase -= floorf(phase);
+  if (phase < 0.5f) {
+    swing = lroundf(PAW_REACH * (1 - 4 * phase) * weight);
+    raise = 0;
+    return;
   }
-  part(-9, 63 - bob, 24, 14, FUR);
-  part(-6, 72 - bob, 17, 4, BELLY);
-  drawFurMarks(-9, 63 - bob);
-  drawCapyHead(13, 52 - bob, eyes, 0);
+  float k = (phase - 0.5f) * 2;
+  swing = lroundf(PAW_REACH * (2 * ease(k) - 1) * weight);
+  raise = lroundf(sinf(k * PI) * 3 * weight);
 }
 
-void drawSitting(int eyes, float yawn) {
-  part(-13, 71, 17, 12, FUR);
-  part(-1, 63, 13, 17, FUR);
-  part(3, 69, 7, 11, BELLY);
-  drawFurMarks(-8, 70);
-  part(-8, 80, 10, 3, MUZZLE);
-  drawLeg(3, 66, 4, GROUND_Y, FUR_DARK);
-  drawLeg(9, 66, 10, GROUND_Y, FUR);
-  drawCapyHead(5, 46, eyes, yawn);
+// breath: 0..2 pixels. headDrop moves just the head. stride: 0 still .. 1 walking.
+void drawPose(const Shape &s, float gait, float stride, int breath, int eyes, float yawn,
+              int headDrop) {
+  int bob = fabsf(sinf(gait * 2 * PI)) * 1.5f * stride;
+  bool lying = s.loaf > 0.5f, sitting = s.sit > 0.5f, stretched = s.stretch > 0.5f;
+
+  // walking legs, behind the body: two far ones (darker), then two near ones
+  const int hips[] = {-15, 9, -21, 3};
+  const float offsets[] = {0.5f, 0, 0, 0.5f};
+  for (int i = 0; i < 4 && !lying; i++) {
+    bool front = i == 1 || i == 3;
+    if (sitting) continue;  // sitting: back legs folded away, front ones drawn later
+    if (stretched && (front || i == 2)) continue;  // i == 2 goes over the body
+    int swing, raise;
+    pawStep(gait + offsets[i], stride, swing, raise);
+    int top = posed(s, hips[i], hips[i], i == 0 ? -19 : -26, hips[i]);
+    drawLeg(top, posed(s, 68 - bob, 68, 66, 68), top + swing, GROUND_Y - raise,
+            i < 2 ? FUR_DARK : FUR);
+  }
+
+  // the long slope of the back when stretching
+  if (s.stretch > 0.05f) {
+    for (int i = 0; i <= 10; i++) {
+      part(posed(s, -9, -9, -16 + 2 * i, -9), posed(s, 63, 63, 62 + i, 63), 12,
+           posed(s, 10, 10, 12 - i / 3, 10), FUR);
+    }
+  }
+  // rump and chest: one oval when walking, two when sitting up
+  part(posed(s, -9, -13, -17, -9), posed(s, 63 - bob, 71, 62, 65 - breath),
+       posed(s, 24, 17, 14, 28), posed(s, 14, 12, 13, 14 + breath), FUR);
+  part(posed(s, -9, -1, -17, -9), posed(s, 63 - bob, 63 - breath / 2, 62, 65 - breath),
+       posed(s, 24, 13, 14, 28), posed(s, 14, 17 + breath / 2, 13, 14 + breath), FUR);
+  if (s.stretch < 0.5f) {  // belly
+    part(posed(s, -6, 3, -15, -4), posed(s, 72 - bob, 69, 72, 74), posed(s, 17, 7, 8, 20),
+         posed(s, 4, 11, 2, 4), BELLY);
+  }
+  drawFurMarks(posed(s, -9, -8, -12, -9), posed(s, 63 - bob, 70, 61, 65 - breath));
+  if (stretched) drawLeg(posed(s, -21, -21, -26, -21), 66, posed(s, -21, -21, -26, -21), GROUND_Y, FUR);
+
+  if (s.sit > 0.1f) {  // folded back leg and the two front legs
+    part(-8, 80, lroundf(10 * s.sit), 3, MUZZLE);
+    if (sitting) {
+      drawLeg(posed(s, 9, 3, 9, 9), posed(s, 68, 66, 68, 68), posed(s, 9, 4, 9, 9), GROUND_Y,
+              FUR_DARK);
+      drawLeg(posed(s, 3, 9, 3, 3), posed(s, 68, 66, 68, 68), posed(s, 3, 10, 3, 3), GROUND_Y,
+              FUR);
+    }
+  }
+  if (lying) part(-22, 74, 9, 5, FUR_DARK);  // tucked-in back leg
+  if (stretched) {
+    drawLeg(posed(s, 9, 9, 9, 9), posed(s, 68, 68, 77, 68), posed(s, 9, 9, 29, 9), GROUND_Y,
+            FUR_DARK);
+  }
+
+  headX = posed(s, 13, 5, 13, 14);
+  headY = posed(s, 52 - bob, 46 - breath / 2, 64, 58) + headDrop;
+  drawCapyHead(headX, headY, eyes, yawn);
+
+  if (stretched) {  // the near front paw reaches out under the chin
+    drawLeg(posed(s, 3, 3, 13, 3), posed(s, 68, 68, 79, 68), posed(s, 3, 3, 36, 3),
+            GROUND_Y + 1, FUR_DARK);
+  }
+  if (lying) {  // front paws
+    part(13, 78, 6, 3, MUZZLE);
+    part(25, 78, 5, 2, MUZZLE);
+  }
 }
 
-// front down, bottom up
-void drawStretching(float yawn) {
-  drawLeg(-19, 66, -19, GROUND_Y, FUR_DARK);
-  for (int i = 0; i <= 10; i++) part(-16 + 2 * i, 62 + i, 12, 12 - i / 3, FUR);
-  part(-17, 62, 14, 13, FUR);
-  drawFurMarks(-12, 61);
-  drawLeg(-26, 66, -26, GROUND_Y, FUR);
-  drawLeg(9, 77, 29, GROUND_Y, FUR_DARK);
-  drawCapyHead(13, 64, EYES_CLOSED, yawn);
-  drawLeg(13, 79, 36, GROUND_Y + 1, FUR_DARK);
+float approach(float from, float to, float step) {
+  return from < to ? min(from + step, to) : max(from - step, to);
+}
+
+// Draws the act, gliding there from whatever was on screen before, so a change of
+// mood or activity is a movement and not a jump. Turning round takes a little hop.
+void showMayoy(const Act &act, bool shadow) {
+  static Shape shape;
+  static float x, lift, turning = 1;
+  static int facing = 1;
+  static unsigned long last = 0;
+  const float TURN_MS = 260;
+
+  unsigned long now = millis();
+  bool fresh = last == 0 || now - last > 500;  // was off screen: start over
+  float dt = fresh ? 0 : min((float)(now - last), 100.0f);
+  last = now;
+  if (fresh) {
+    shape = act.shape;
+    x = act.x;
+    lift = act.lift;
+    facing = act.facing;
+    turning = 1;
+  }
+  shape.sit = approach(shape.sit, act.shape.sit, dt / 350);
+  shape.stretch = approach(shape.stretch, act.shape.stretch, dt / 350);
+  shape.loaf = approach(shape.loaf, act.shape.loaf, dt / 350);
+  x += (act.x - x) * (1 - expf(-dt / 110));
+  lift += (act.lift - lift) * (1 - expf(-dt / 40));
+
+  if (turning >= 1 && act.facing != facing) turning = 0;
+  float hop = 0;
+  if (turning < 1) {
+    float before = turning;
+    turning = min(turning + dt / TURN_MS, 1.0f);
+    if (before < 0.5f && turning >= 0.5f) facing = -facing;  // flips at the top
+    hop = sinf(turning * PI) * 4;
+  }
+
+  capyX = lroundf(x);
+  capyDir = facing;
+  if (shadow) fillOval(capyX, GROUND_Y, 26 - lroundf((lift + hop) / 2), 2, SHADOW);
+  capyLift = lroundf(lift + hop);
+  drawPose(shape, act.gait, act.stride, act.breath, act.eyes, act.yawn, act.headDrop);
+}
+
+// open, with a quick half-shut-half either side of each blink
+int blinking(unsigned long now) {
+  uint32_t slot = now / 3400;
+  uint32_t hash = slot * 2654435761u;
+  long t = (long)(now % 3400) - (long)((hash >> 8) % 2200);
+  if ((hash >> 4) % 4 == 0 && t >= 320) t -= 320;  // now and then a double blink
+  if (t < 0 || t >= 220) return EYES_OPEN;
+  return t >= 60 && t < 160 ? EYES_CLOSED : EYES_HALF;
+}
+
+// 0..2 pixels, slow
+int breathing(unsigned long now, unsigned long period) {
+  return lroundf(1 - cosf((now % period) * 2 * PI / period));
 }
 
 void drawGrass() {
@@ -828,7 +947,7 @@ void drawGrass() {
 }
 
 void drawButterfly(int x, int y) {
-  int wing = millis() / 120 % 2 ? 3 : 1;  // flapping
+  int wing = 1 + lroundf(2 * fabs(sin(millis() / 90.0)));  // flapping
   fillOval(x - wing, y - 1, wing, 3, PINK);
   fillOval(x + wing, y - 1, wing, 3, PINK);
   canvas.drawFastVLine(x, y - 3, 6, DARK_BROWN);
@@ -836,53 +955,100 @@ void drawButterfly(int x, int y) {
 
 // What it does while up and about, in order, then starts over
 const int WALK = 0, SIT = 1, STRETCH = 2, CHASE = 3;
-struct Step {
-  int action;
-  unsigned long ms;
-  int from, to;  // where it starts and ends up
-  int facing;
-};
 const Step ROUTINE[] = {
     {WALK, 6000, 32, 86, 1},    {SIT, 5000, 86, 86, 1},   {WALK, 5000, 86, 42, -1},
-    {STRETCH, 4500, 42, 42, 1}, {CHASE, 7000, 42, 84, 1}, {SIT, 4000, 84, 84, -1},
-    {WALK, 6000, 84, 32, -1},
+    {STRETCH, 4500, 42, 42, 1}, {CHASE, 7000, 42, 76, 1}, {SIT, 4000, 76, 76, -1},
+    {WALK, 6000, 76, 32, -1},
 };
+
+// share of the way covered, speeding up and slowing down; `speed` is 0..1
+float travel(float t, float length, float &speed) {
+  const float RAMP = 700;
+  float cruise = 1 / (length - RAMP);
+  if (t < RAMP) {
+    speed = t / RAMP;
+    return cruise * t * t / (2 * RAMP);
+  }
+  if (t > length - RAMP) {
+    float left = max(length - t, 0.0f);
+    speed = left / RAMP;
+    return 1 - cruise * left * left / (2 * RAMP);
+  }
+  speed = 1;
+  return cruise * (t - RAMP / 2);
+}
+
+// walking from one side of the step to the other, taking `length` ms
+void walkAlong(Act &act, const Step &step, float t, float length) {
+  float speed;
+  float share = travel(min(t, length), length, speed);
+  act.x = step.from + (step.to - step.from) * share;
+  act.gait = abs(step.to - step.from) * share / STEP_LENGTH;
+  act.stride = clip01(speed * 1.6f);
+}
 
 void drawRoutine(int mood) {
   unsigned long now = millis();
   unsigned long total = 0;
   for (auto &step : ROUTINE) total += step.ms;
-  unsigned long t = now % total;
+  unsigned long left = now % total;
   int index = 0;
-  while (t >= ROUTINE[index].ms) t -= ROUTINE[index++].ms;
+  while (left >= ROUTINE[index].ms) left -= ROUTINE[index++].ms;
   const Step &step = ROUTINE[index];
-  float progress = t / (float)step.ms;
+  float t = left, ms = step.ms;
 
-  capyX = step.from + round((step.to - step.from) * progress);
-  capyDir = step.facing;
-  capyLift = step.action == CHASE ? round(abs(sin(t / 350.0)) * 6) : 0;
-  int blink = now % 4000 < 150 ? EYES_CLOSED : EYES_OPEN;
+  Act act;
+  act.x = step.from;
+  act.facing = step.facing;
+  act.eyes = blinking(now);
+  bool butterfly = false;
+  int flyX = 0, flyY = 0;
+
+  if (step.action == WALK) {
+    walkAlong(act, step, t, ms);
+  } else if (step.action == SIT) {
+    act.shape.sit = during(t, 0, ms - 150, 450);
+    act.breath = breathing(now, 2600);
+    // yawns in the morning, looks pleased later in the day
+    if (mood == MORNING) act.yawn = during(t, 1200, 3200, 700);
+    else if (t > ms * 0.62f && t < ms - 500) act.eyes = EYES_HAPPY;
+    if (act.yawn > 0.3f) act.eyes = EYES_CLOSED;
+  } else if (step.action == STRETCH) {
+    act.shape.stretch = during(t, 150, ms - 150, 900);
+    if (t > 1500 && t < 2900) act.x += lroundf(sinf(t / 70));  // a little wiggle
+    if (act.shape.stretch > 0.4f) act.eyes = EYES_CLOSED;
+    if (mood == MORNING) act.yawn = during(t, 1200, 3500, 800);
+  } else {
+    // follows the butterfly, crouches, pounces, misses
+    walkAlong(act, step, t, 4600);
+    act.shape.stretch = 0.4f * during(t, 4500, 5200, 300);
+    if (t > 4700 && t < 5100) act.x += lroundf(sinf(t / 45));
+    if (t >= 5100 && t < 5800) {
+      float k = (t - 5100) / 700;
+      act.lift = sinf(k * PI) * 12;
+      act.x = step.to + 6 * ease(k);
+    } else if (t >= 5800) {
+      act.x = step.to + 6 - 6 * ease((t - 5800) / 1000);
+      act.headDrop = lroundf(3 * during(t, 5800, 6200, 180));  // lands
+    }
+    if (t > 6100) act.eyes = EYES_HAPPY;
+
+    // it flies in, stays just ahead, and gets away
+    float bx = min((float)(act.x + 40 + sin(now / 430.0) * 6), 122.0f);
+    float by = 32 + sin(now / 210.0) * 7;
+    float come = ease(t / 900);
+    bx = 136 + (bx - 136) * come;
+    float gone = ease((t - 5100) / 1500);
+    bx += (112 - bx) * gone;
+    by += (-12 - by) * gone;
+    butterfly = true;
+    flyX = lroundf(bx);
+    flyY = lroundf(by);
+  }
 
   drawGrass();
-  fillOval(capyX, GROUND_Y, 26, 2, SHADOW);
-
-  if (step.action == SIT) {
-    // yawns in the morning, looks pleased later in the day
-    float yawn = 0;
-    if (mood == MORNING && t > 1200 && t < 3200) yawn = sin((t - 1200) / 2000.0 * PI);
-    int eyes = blink;
-    if (progress > 0.65f) eyes = EYES_HAPPY;
-    if (yawn > 0.3f) eyes = EYES_CLOSED;
-    drawSitting(eyes, yawn);
-  } else if (step.action == STRETCH) {
-    drawStretching(mood == MORNING ? sin(progress * PI) : 0);
-  } else {
-    drawWalking(now / 110.0f, blink);
-    if (step.action == CHASE) {
-      int x = min(capyX + 34 + (int)round(sin(now / 300.0) * 6), 122);
-      drawButterfly(x, 32 + round(sin(now / 210.0) * 7));
-    }
-  }
+  showMayoy(act, true);
+  if (butterfly) drawButterfly(flyX, flyY);
 }
 
 void drawCapybara(int mood) {
@@ -894,21 +1060,39 @@ void drawCapybara(int mood) {
 
   fillOval(64, 80, 52, 8, CUSHION_SHADE);
   fillOval(64, 78, 52, 7, CUSHION);
-  capyX = 60;
-  capyDir = 1;
-  capyLift = 0;
+  Act act;
+  act.shape.loaf = 1;
 
   if (mood == EVENING) {
-    int eyes = now % 4000 < 150 ? EYES_CLOSED : EYES_OPEN;
-    if (now % 9000 > 6000) eyes = EYES_HAPPY;
-    drawLoaf(eyes, 0, 58);
+    act.breath = breathing(now, 4000);
+    act.eyes = blinking(now);
+    if (now % 9000 > 6000) {
+      act.eyes = EYES_HAPPY;
+      act.headDrop = lroundf(during(now % 9000, 6000, 9000, 600));
+    }
+    showMayoy(act, false);
   } else if (mood == SLEEPY) {
-    float yawn = now % 11000 < 2000 ? sin(now % 11000 / 2000.0 * PI) : 0;
-    bool nodding = now % 7000 > 5200;
-    int eyes = nodding || yawn > 0.3f ? EYES_CLOSED : EYES_HALF;
-    drawLoaf(eyes, yawn, nodding ? 63 : 60);
+    act.breath = breathing(now, 4200);
+    act.yawn = during(now % 11000, 0, 2200, 800);
+    act.eyes = blinking(now) == EYES_CLOSED ? EYES_CLOSED : EYES_HALF;
+    act.headDrop = 2;
+    // the head sinks as it dozes off, then jerks back up
+    float t = now % 7000;
+    if (t > 4200 && t < 6600) {
+      float k = ease((t - 4200) / 2000);
+      act.headDrop = 2 + lroundf(4 * k);
+      if (k > 0.35f) act.eyes = EYES_CLOSED;
+    } else if (t >= 6600) {
+      act.eyes = EYES_OPEN;
+      act.headDrop = 1;
+    }
+    if (act.yawn > 0.3f) act.eyes = EYES_CLOSED;
+    showMayoy(act, false);
   } else {
-    drawLoaf(EYES_CLOSED, 0, 66);
+    act.breath = breathing(now, 4800);
+    act.eyes = EYES_CLOSED;
+    act.headDrop = 8 - act.breath / 2;
+    showMayoy(act, false);
     // "z z z" drifting up towards the moon
     for (int i = 0; i < 3; i++) {
       unsigned long t = (now + i * 1400) % 4200;
@@ -1054,24 +1238,30 @@ void drawFloatingNotes() {
   }
 }
 
+// sitting up, for reactions and voice commands
+Act sittingAct(float x) {
+  Act act;
+  act.shape.sit = 1;
+  act.x = x;
+  act.eyes = blinking(millis());
+  act.breath = breathing(millis(), 2600);
+  return act;
+}
+
 // sitting down with whatever fits the activity, at any time of day
 void drawReaction(int reaction, int mood) {
   unsigned long now = millis();
   bool laptop = reaction == CODING || reaction == WORKING || reaction == BROWSING;
-  capyX = laptop ? 46 : reaction == PICKING ? 54 : 50;
-  capyDir = 1;
-  capyLift = 0;
+  Act act = sittingAct(laptop ? 46 : reaction == PICKING ? 54 : 50);
 
   bool late = mood == SLEEPING || mood == SLEEPY;
-  int eyes = late ? EYES_HALF : EYES_OPEN;
-  if (now % 4000 < 150) eyes = EYES_CLOSED;
-  if ((reaction == WATCHING || reaction == PICKING) && now % 7000 > 4500) eyes = EYES_HAPPY;
+  if (late && act.eyes == EYES_OPEN) act.eyes = EYES_HALF;
+  if ((reaction == WATCHING || reaction == PICKING) && now % 7000 > 4500) act.eyes = EYES_HAPPY;
 
   drawGrass();
-  fillOval(capyX, GROUND_Y, 26, 2, SHADOW);
-  drawSitting(eyes, 0);
+  showMayoy(act, true);
 
-  const int hx = 5, hy = 46;  // where the head is when sitting
+  const int hx = headX, hy = headY;
   if (reaction == GAMING) {
     drawHeadset(hx, hy, true);
     drawController();
@@ -1094,12 +1284,15 @@ void drawReaction(int reaction, int mood) {
 void drawDance(int mood) {
   unsigned long now = millis();
   drawGrass();
-  capyX = 64 + (int)round(sin(now / 400.0) * 8);
-  capyDir = now / 700 % 2 ? 1 : -1;
-  fillOval(capyX, GROUND_Y, 26, 2, SHADOW);
-  capyLift = round(abs(sin(now / 170.0)) * 6);
-  drawWalking(now / 80.0f, EYES_HAPPY);
-  drawHeadset(13, 52 - (int)(abs(sin(now / 80.0f)) * 1.5f), false);
+  Act act;
+  act.x = 64 + sin(now / 400.0) * 8;
+  act.facing = now / 700 % 2 ? 1 : -1;
+  act.lift = fabs(sin(now / 170.0)) * 6;
+  act.gait = (now % 500) / 500.0f;
+  act.stride = 1;
+  act.eyes = EYES_HAPPY;
+  showMayoy(act, true);
+  drawHeadset(headX, headY, false);
   capyLift = 0;
   drawFloatingNotes();
 }
@@ -1165,14 +1358,13 @@ void drawVoice(int state, int mood) {
   }
   drawSky();
   drawGrass();
-  capyX = 50;
-  capyDir = 1;
-  capyLift = state == ANSWERED && answerGood ? round(abs(sin(now / 170.0)) * 5) : 0;
-  fillOval(capyX, GROUND_Y, 26, 2, SHADOW);
-  int eyes = now % 4000 < 150 ? EYES_CLOSED : EYES_OPEN;
-  if (state == ANSWERED) eyes = answerGood ? EYES_HAPPY : EYES_HALF;
-  drawSitting(eyes, 0);
-  drawHeadset(5, 46, true);
+  Act act = sittingAct(50);
+  if (state == ANSWERED) {
+    act.eyes = answerGood ? EYES_HAPPY : EYES_HALF;
+    if (answerGood) act.lift = fabs(sin(now / 170.0)) * 5;
+  }
+  showMayoy(act, true);
+  drawHeadset(headX, headY, true);
   capyLift = 0;
 
   text.setFont(u8g2_font_6x13_te);
