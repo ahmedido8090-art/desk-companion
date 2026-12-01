@@ -30,6 +30,7 @@ from winrt.windows.storage.streams import Buffer, InputStreamOptions
 import speaker
 import youtube
 from activity import activity_for, focused_window
+from sun import sun_times
 
 LYRIC_OFFSET = 0.3  # seconds; raise if lyrics feel late, lower if early
 USB_VENDORS = {0x10C4, 0x1A86, 0x0403, 0x303A}  # CP210x, CH340, FTDI, Espressif
@@ -359,8 +360,9 @@ async def main():
             print("Activity failed:", repr(error))
             doing = ""
         # used only when no music is playing, so Spotify always has priority
+        sunrise, sunset = sun_times(today)
         message = (f"I\t{today:%H:%M}\t{today:%a} {today.day} {today:%b %Y}"
-                   f"\t{clean(doing)}")
+                   f"\t{sunrise}\t{sunset}\t{clean(doing)}")
         shown = message
         if now and now["title"]:
             key = (now["title"], now["artist"])

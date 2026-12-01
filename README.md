@@ -71,6 +71,44 @@ The first start with voice downloads the speech model, which can take a few
 minutes. To start with Windows, make a shortcut to `.venv\Scripts\pythonw.exe`
 with `companion.py` as its argument and put it in the `shell:startup` folder.
 
+## Day and night (TFT version): set for Cairo, Egypt
+
+**The times are tailored to Cairo.** The sky follows the real sunrise and sunset
+there, worked out offline for each day, and the capybara (Mayoy) keeps later
+hours to match:
+
+| PC time | Mayoy |
+|---|---|
+| 2:00 AM – 7:59 AM | Sleeping |
+| 8:00 AM – 10:59 AM | Waking up and yawning |
+| 11:00 AM – sunset | Active |
+| Sunset – 11:59 PM | Relaxed and happy |
+| 12:00 AM – 1:59 AM | Sleepy |
+
+While you're using an app, Mayoy may react to it instead. The sky turns to dawn
+30 minutes before sunrise, to day 75 minutes after it, to sunset colours an hour
+before sunset and to night 30 minutes after it. Without a recent time from the PC,
+Mayoy sleeps under a night sky.
+
+### Using another city
+
+1. In `tft-companion/pc/sun.py`, set `LATITUDE` and `LONGITUDE` to your city's
+   decimal coordinates (north and east are positive, south and west negative).
+   For example, London is `51.5074, -0.1278`.
+2. Set the Windows time zone to that city's. The clock and the sun times both use
+   it, including summer time.
+3. Restart the PC script. This is enough to move the sky; no reflash is needed.
+4. Optional: to change Mayoy's hours, edit `currentMood()` in
+   `tft-companion/companion/companion.ino` (times are minutes after midnight, so
+   `8 * 60` is 8:00 AM), update the table above if you keep a fork, and upload the
+   firmware again. The sky offsets are in `currentSky()` just below it.
+
+The sun calculation doesn't handle places and dates where the sun never rises or
+never sets (inside the polar circles).
+
+If you're updating from an earlier version, update both the firmware and the PC
+script: the time message between them has changed.
+
 ## Voice commands
 
 Hold the button, speak, let go. Speech is recognised on your PC

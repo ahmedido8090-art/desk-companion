@@ -62,6 +62,7 @@ unsigned long shownAt[MAX_WORDS];  // when each word appeared, 0 = not yet
 
 String title, lyric;
 String clockText, dateText, activity;
+int sunrise = 6 * 60, sunset = 18 * 60;  // minutes after midnight, sent by the PC
 long songPos = 0, songLen = 0;      // seconds
 long lineElapsed = 0, lineLen = 0;  // milliseconds, lineLen 0 = no karaoke
 unsigned long lineReceived = 0;
@@ -247,7 +248,7 @@ unsigned long answeredRecording = 0;  // which recording has been answered
 // Tab separated messages:
 //   V  kind (0 failed, 1 done, 2 long answer, 3 volume)  text (empty = clear)
 //      for volume the text is "percent label"
-//   I clock  date  activity (may be empty)
+//   I clock  date  sunrise  sunset (minutes after midnight)  activity (may be empty)
 //   P  title  position(s)  length(s)  line elapsed(ms)  line length(ms)  lyric
 //      (an empty lyric means "no lyrics here": the cover is shown big)
 //   A  album cover, 4 hex digits per pixel (belongs to the song in the last P)
@@ -296,10 +297,12 @@ void handleMessage() {
     answeredRecording = micStarted;
     return;
   }
-  if (msg.startsWith("I\t") && splitFields(msg, f, 4)) {
+  if (msg.startsWith("I\t") && splitFields(msg, f, 6)) {
     clockText = f[1];
     dateText = f[2];
-    activity = f[3];
+    sunrise = f[3].toInt();
+    sunset = f[4].toInt();
+    activity = f[5];
     playing = false;
     lastData = millis();
     return;
@@ -541,12 +544,14 @@ void drawLyrics() {
   drawSongTime();
 }
 
-// idle scene: a capybara whose day follows the clock
-const int SLEEPING = 0;  // 00:00 - 05:59
-const int MORNING = 1;   // 06:00 - 09:59, just woke up and still yawning
-const int DAY = 2;       // 10:00 - 17:59
-const int EVENING = 3;   // 18:00 - 20:59
-const int SLEEPY = 4;    // 21:00 - 23:59
+// idle scene: a capybara on Cairo hours, under a sky that follows the sun
+const int SLEEPING = 0;  // 02:00 - 07:59
+const int MORNING = 1;   // 08:00 - 10:59, just woke up and still yawning
+const int DAY = 2;       // 11:00 - sunset
+const int EVENING = 3;   // sunset - 23:59, relaxed
+const int SLEEPY = 4;    // 00:00 - 01:59
+
+const int SKY_NIGHT = 0, SKY_DAWN = 1, SKY_DAY = 2, SKY_DUSK = 3;
 
 const int EYES_CLOSED = 0, EYES_OPEN = 1, EYES_HALF = 2, EYES_HAPPY = 3;
 const uint16_t FUR = 0xB3E9;
@@ -572,15 +577,29 @@ void fillOval(int cx, int cy, int rx, int ry, uint16_t color) {
   }
 }
 
+// minutes after midnight, or -1 without a fresh time from the PC
+int minuteNow() {
+  if (clockText.length() < 5 || millis() - lastData > TIMEOUT_MS) return -1;
+  return clockText.toInt() * 60 + clockText.substring(3).toInt();
+}
+
 int currentMood() {
-  // without a fresh time from the PC the cat just sleeps
-  if (clockText.length() < 5 || millis() - lastData > TIMEOUT_MS) return SLEEPING;
-  int hour = clockText.toInt();
-  if (hour < 6) return SLEEPING;
-  if (hour < 10) return MORNING;
-  if (hour < 18) return DAY;
-  if (hour < 21) return EVENING;
-  return SLEEPY;
+  // without a fresh time from the PC the capybara just sleeps
+  int now = minuteNow();
+  if (now < 0) return SLEEPING;
+  if (now < 2 * 60) return SLEEPY;
+  if (now < 8 * 60) return SLEEPING;
+  if (now < 11 * 60) return MORNING;
+  if (now < sunset) return DAY;
+  return EVENING;
+}
+
+int currentSky() {
+  int now = minuteNow();
+  if (now < 0 || now < sunrise - 30 || now >= sunset + 30) return SKY_NIGHT;
+  if (now < sunrise + 75) return SKY_DAWN;
+  if (now < sunset - 60) return SKY_DAY;
+  return SKY_DUSK;
 }
 
 void drawSun(int x, int y, uint16_t color, bool rays) {
@@ -599,14 +618,14 @@ void drawCloud(int x, int y, uint16_t color) {
   canvas.fillCircle(x + 4, y - 1, 6, color);
 }
 
-void drawSky(int mood) {
-  // colour at the top and at the horizon, one row per mood
+void drawSky() {
+  int sky = currentSky();
+  // colour at the top and at the horizon, one row per kind of sky
   const uint8_t colors[][6] = {{8, 14, 52, 3, 5, 20},
                                {90, 120, 200, 250, 170, 130},
                                {60, 140, 230, 150, 205, 245},
-                               {60, 40, 110, 220, 100, 80},
-                               {18, 20, 66, 12, 12, 40}};
-  const uint8_t *c = colors[mood];
+                               {60, 40, 110, 220, 100, 80}};
+  const uint8_t *c = colors[sky];
   for (int y = 0; y < 100; y++) {
     float mix = min(y / 70.0f, 1.0f);
     float light = y < 70 ? 1.0f : (100 - y) / 30.0f;  // fades to black
@@ -616,7 +635,7 @@ void drawSky(int mood) {
                                       (c[2] + (c[5] - c[2]) * mix) * light));
   }
 
-  bool night = mood == SLEEPING || mood == SLEEPY;
+  bool night = sky == SKY_NIGHT;
   if (night) {
     // crescent moon: one circle with a second one cut out of it
     for (int dy = -10; dy <= 10; dy++) {
@@ -630,7 +649,7 @@ void drawSky(int mood) {
 
   const uint8_t stars[][2] = {{10, 10}, {30, 24}, {52, 8},  {76, 20},
                               {17, 43}, {118, 42}, {88, 6}};
-  int starCount = night ? 7 : mood == EVENING ? 3 : 0;
+  int starCount = night ? 7 : sky == SKY_DUSK ? 3 : 0;
   for (int i = 0; i < starCount; i++) {
     int x = stars[i][0], y = stars[i][1];
     // each one sparkles now and then, at its own moment
@@ -641,12 +660,12 @@ void drawSky(int mood) {
     canvas.drawPixel(x, y, WHITE);
   }
 
-  if (mood == MORNING) drawSun(106, 30, tft.color565(255, 210, 90), true);
-  if (mood == DAY) drawSun(106, 17, tft.color565(255, 225, 60), true);
-  if (mood == EVENING) drawSun(108, 40, tft.color565(255, 140, 60), false);
+  if (sky == SKY_DAWN) drawSun(106, 30, tft.color565(255, 210, 90), true);
+  if (sky == SKY_DAY) drawSun(106, 17, tft.color565(255, 225, 60), true);
+  if (sky == SKY_DUSK) drawSun(108, 40, tft.color565(255, 140, 60), false);
 
-  if (mood == MORNING || mood == DAY) {
-    uint16_t cloud = mood == DAY ? WHITE : tft.color565(255, 225, 215);
+  if (sky == SKY_DAWN || sky == SKY_DAY) {
+    uint16_t cloud = sky == SKY_DAY ? WHITE : tft.color565(255, 225, 215);
     // slowly drift to the right and come back in from the left
     drawCloud((int)((millis() / 400 + 44) % 170) - 20, 16, cloud);
     drawCloud((int)((millis() / 600 + 94) % 170) - 20, 30, cloud);
@@ -795,8 +814,8 @@ void drawStretching(float yawn) {
   drawLeg(13, 79, 36, GROUND_Y + 1, FUR_DARK);
 }
 
-void drawGrass(int mood) {
-  float dim = mood == SLEEPING || mood == SLEEPY ? 0.4f : 1.0f;
+void drawGrass() {
+  float dim = currentSky() == SKY_NIGHT ? 0.4f : 1.0f;
   for (int y = 76; y < 96; y++) {
     float light = dim * (y < 86 ? 1.0f : (96 - y) / 10.0f);
     canvas.drawFastHLine(0, y, SCREEN_W, tft.color565(70 * light, 160 * light, 70 * light));
@@ -844,7 +863,7 @@ void drawRoutine(int mood) {
   capyLift = step.action == CHASE ? round(abs(sin(t / 350.0)) * 6) : 0;
   int blink = now % 4000 < 150 ? EYES_CLOSED : EYES_OPEN;
 
-  drawGrass(mood);
+  drawGrass();
   fillOval(capyX, GROUND_Y, 26, 2, SHADOW);
 
   if (step.action == SIT) {
@@ -1048,7 +1067,7 @@ void drawReaction(int reaction, int mood) {
   if (now % 4000 < 150) eyes = EYES_CLOSED;
   if ((reaction == WATCHING || reaction == PICKING) && now % 7000 > 4500) eyes = EYES_HAPPY;
 
-  drawGrass(mood);
+  drawGrass();
   fillOval(capyX, GROUND_Y, 26, 2, SHADOW);
   drawSitting(eyes, 0);
 
@@ -1074,7 +1093,7 @@ void drawReaction(int reaction, int mood) {
 // a new song: dance before the lyrics appear
 void drawDance(int mood) {
   unsigned long now = millis();
-  drawGrass(mood);
+  drawGrass();
   capyX = 64 + (int)round(sin(now / 400.0) * 8);
   capyDir = now / 700 % 2 ? 1 : -1;
   fillOval(capyX, GROUND_Y, 26, 2, SHADOW);
@@ -1144,8 +1163,8 @@ void drawVoice(int state, int mood) {
     drawLongAnswer();
     return;
   }
-  drawSky(mood);
-  drawGrass(mood);
+  drawSky();
+  drawGrass();
   capyX = 50;
   capyDir = 1;
   capyLift = state == ANSWERED && answerGood ? round(abs(sin(now / 170.0)) * 5) : 0;
@@ -1222,7 +1241,7 @@ void loop() {
   } else if (playing && millis() - danceStart < DANCE_MS) {
     requestCover();
     int mood = currentMood();
-    drawSky(mood);
+    drawSky();
     drawDance(mood);
     drawTitle(TITLE_Y);
     drawCentered(135, "new song!", WHITE);
@@ -1232,7 +1251,7 @@ void loop() {
   } else {
     int mood = currentMood();
     int reaction = currentReaction();
-    drawSky(mood);
+    drawSky();
     if (reaction == NOTHING) drawCapybara(mood);
     else drawReaction(reaction, mood);
     drawClock();
